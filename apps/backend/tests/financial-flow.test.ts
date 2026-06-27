@@ -2,6 +2,7 @@
     import { prisma } from "../src/db/prisma";
     import {
     calculateFees,
+    dailySettlement,
     recordOrder,
     recordPayment,
     verifyLedgerBalance
@@ -20,6 +21,10 @@
     const concurrentPaymentOrderId = `test_order_payment_race_${suffix}`;
     const orderId100 = `test_order_100_${suffix}`;
     const orderId1000 = `test_order_1000_${suffix}`;
+    const settlementOrderId = `test_order_settlement_${suffix}`;
+    const settlementWindowOrderId = `test_order_settlement_window_${suffix}`;
+    const settlementOutsideWindowOrderId = `test_order_settlement_outside_window_${suffix}`;
+    const settlementRaceOrderId = `test_order_settlement_race_${suffix}`;
 
     const orderBody = {
         orderId,
@@ -369,6 +374,35 @@
     const settlementDate = `${year}-${month}-${day}`;
     const idempotencyKey = `idem_settlement_${suffix}`;
 
+        await recordOrder({
+        orderId: settlementOrderId,
+        amount: "80.0000",
+        customerId: "cust_settlement",
+        paymentMethod: "card",
+        idempotencyKey: `idem_settlement_order_${suffix}`
+        });
+
+        await recordPayment({
+        orderId: settlementOrderId,
+        amount: "80.0000",
+        stripeChargeId: `ch_settlement_${suffix}`,
+        idempotencyKey: `idem_settlement_pay_${suffix}`
+        });
+
+        await calculateFees({
+        orderId: settlementOrderId,
+        idempotencyKey: `idem_settlement_fee_${suffix}`
+        });
+
+        await prisma.order.update({
+        where: {
+            id: settlementOrderId
+        },
+        data: {
+            createdAt: new Date(`${settlementDate}T12:00:00.000Z`)
+        }
+        });
+
         const first = await app.inject({
         method: "POST",
         url: "/settle",
@@ -398,6 +432,136 @@
         }
         });
 
+        expect(events.length).toBe(1);
+    });
+
+    test("settlement only processes eligible orders from the requested day", async () => {
+        const settlementDate = `${2600 + (suffix % 300)}-04-12`;
+        const nextDate = `${2600 + (suffix % 300)}-04-13`;
+
+        for (const [targetOrderId, createdAt] of [
+        [settlementWindowOrderId, `${settlementDate}T08:00:00.000Z`],
+        [settlementOutsideWindowOrderId, `${nextDate}T08:00:00.000Z`]
+        ] as const) {
+        await recordOrder({
+            orderId: targetOrderId,
+            amount: "60.0000",
+            customerId: `cust_${targetOrderId}`,
+            paymentMethod: "card",
+            idempotencyKey: `idem_${targetOrderId}_order`
+        });
+
+        await recordPayment({
+            orderId: targetOrderId,
+            amount: "60.0000",
+            stripeChargeId: `ch_${targetOrderId}`,
+            idempotencyKey: `idem_${targetOrderId}_pay`
+        });
+
+        await calculateFees({
+            orderId: targetOrderId,
+            idempotencyKey: `idem_${targetOrderId}_fee`
+        });
+
+        await prisma.order.update({
+            where: {
+            id: targetOrderId
+            },
+            data: {
+            createdAt: new Date(createdAt)
+            }
+        });
+        }
+
+        const settlement = await dailySettlement({
+        settlementDate,
+        idempotencyKey: `idem_settlement_window_${suffix}`
+        });
+
+        expect(settlement.amount.toString()).toBe("58.2");
+
+        const settledOrder = await prisma.order.findUnique({
+        where: {
+            id: settlementWindowOrderId
+        }
+        });
+        const outsideOrder = await prisma.order.findUnique({
+        where: {
+            id: settlementOutsideWindowOrderId
+        }
+        });
+
+        expect(settledOrder?.status).toBe("SETTLED");
+        expect(outsideOrder?.status).toBe("FEE_CALCULATED");
+
+        const outsideSettlementEvent = await prisma.eventLog.findFirst({
+        where: {
+            aggregateId: settlementOutsideWindowOrderId,
+            eventType: "SettlementProcessed"
+        }
+        });
+
+        expect(outsideSettlementEvent).toBeNull();
+    });
+
+    test("concurrent settlements for the same day create one settlement record", async () => {
+        const settlementDate = `${2700 + (suffix % 200)}-05-16`;
+
+        await recordOrder({
+        orderId: settlementRaceOrderId,
+        amount: "40.0000",
+        customerId: "cust_settlement_race",
+        paymentMethod: "card",
+        idempotencyKey: `idem_settlement_race_order_${suffix}`
+        });
+
+        await recordPayment({
+        orderId: settlementRaceOrderId,
+        amount: "40.0000",
+        stripeChargeId: `ch_settlement_race_${suffix}`,
+        idempotencyKey: `idem_settlement_race_pay_${suffix}`
+        });
+
+        await calculateFees({
+        orderId: settlementRaceOrderId,
+        idempotencyKey: `idem_settlement_race_fee_${suffix}`
+        });
+
+        await prisma.order.update({
+        where: {
+            id: settlementRaceOrderId
+        },
+        data: {
+            createdAt: new Date(`${settlementDate}T10:00:00.000Z`)
+        }
+        });
+
+        const results = await Promise.allSettled([
+        dailySettlement({
+            settlementDate,
+            idempotencyKey: `idem_settlement_race_a_${suffix}`
+        }),
+        dailySettlement({
+            settlementDate,
+            idempotencyKey: `idem_settlement_race_b_${suffix}`
+        })
+        ]);
+
+        expect(results.every((result) => result.status === "fulfilled")).toBe(true);
+
+        const settlements = await prisma.settlement.findMany({
+        where: {
+            settlementDate: new Date(`${settlementDate}T00:00:00.000Z`)
+        }
+        });
+        const events = await prisma.eventLog.findMany({
+        where: {
+            aggregateId: settlementRaceOrderId,
+            eventType: "SettlementProcessed"
+        }
+        });
+
+        expect(settlements.length).toBe(1);
         expect(events.length).toBe(1);
     });
 

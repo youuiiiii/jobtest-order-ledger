@@ -51,6 +51,22 @@ function toMoney(value: Decimal.Value) {
   return new Decimal(value).toDecimalPlaces(4).toFixed(4);
 }
 
+function parseSettlementWindow(settlementDateInput: string) {
+  const settlementDate = new Date(`${settlementDateInput}T00:00:00.000Z`);
+
+  if (Number.isNaN(settlementDate.getTime())) {
+    throw new Error("Invalid settlementDate");
+  }
+
+  const nextSettlementDate = new Date(settlementDate);
+  nextSettlementDate.setUTCDate(nextSettlementDate.getUTCDate() + 1);
+
+  return {
+    settlementDate,
+    nextSettlementDate
+  };
+}
+
 export async function recordOrder(input: RecordOrderInput) {
   const amount = new Decimal(input.amount);
 
@@ -593,6 +609,10 @@ async function recordOrderStatusEvent(input: OrderMutationInput & {
 }
 
 export async function dailySettlement(input: DailySettlementInput) {
+  const { settlementDate, nextSettlementDate } = parseSettlementWindow(
+    input.settlementDate
+  );
+
   const existingSettlement = await prisma.settlement.findUnique({
     where: {
       idempotencyKey: input.idempotencyKey
@@ -603,18 +623,30 @@ export async function dailySettlement(input: DailySettlementInput) {
     return existingSettlement;
   }
 
-  const settlementDate = new Date(input.settlementDate);
+  const existingSettlementForDate = await prisma.settlement.findUnique({
+    where: {
+      settlementDate
+    }
+  });
 
-  if (Number.isNaN(settlementDate.getTime())) {
-    throw new Error("Invalid settlementDate");
+  if (existingSettlementForDate) {
+    return existingSettlementForDate;
   }
 
-  return prisma.$transaction(async (tx) => {
+  try {
+    return await prisma.$transaction(async (tx) => {
     const orders = await tx.order.findMany({
       where: {
         status: {
           in: ["FEE_CALCULATED", "SHIPPED", "DELIVERED"]
+        },
+        createdAt: {
+          gte: settlementDate,
+          lt: nextSettlementDate
         }
+      },
+      orderBy: {
+        createdAt: "asc"
       }
     });
 
@@ -681,7 +713,25 @@ export async function dailySettlement(input: DailySettlementInput) {
     }
 
     return settlement;
-  });
+    });
+  } catch (error) {
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === "P2002"
+    ) {
+      const settlement = await prisma.settlement.findUnique({
+        where: {
+          settlementDate
+        }
+      });
+
+      if (settlement) {
+        return settlement;
+      }
+    }
+
+    throw error;
+  }
 }
 
 export async function verifyLedgerBalance(orderId: string) {
