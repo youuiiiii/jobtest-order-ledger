@@ -61,6 +61,26 @@ The system records immutable financial events, maintains a double-entry ledger, 
 `-- README.md
 ```
 
+## Architecture Diagram
+
+```mermaid
+flowchart LR
+  User[Seller / Finance Operator] --> Frontend[Next.js Seller Dashboard - Vercel]
+  Frontend --> Backend[Fastify Backend API - Render]
+  Backend --> Prisma[Prisma ORM]
+  Prisma --> Database[(Supabase PostgreSQL)]
+
+  Backend --> EventLog[EventLog - Immutable Events]
+  Backend --> Ledger[LedgerEntry - Double-Entry Ledger]
+  Backend --> StripeMock[Mock Stripe Payment Processor]
+
+  EventLog --> Audit[Audit Trail]
+  Ledger --> Balance[Ledger Balance Verification]
+```
+
+The frontend communicates only with the backend API. The backend owns all financial logic, including event recording, ledger writing, idempotency handling, refund processing, fulfillment transitions, and daily settlement. Prisma is used as the database access layer for Supabase PostgreSQL.
+
+
 ## Financial Flow
 
 The main successful order flow is:
@@ -426,20 +446,33 @@ seller payout = order amount - fee
 Frontend URL:
 
 ```txt
-TBD
+https://entropi-jfe-frontend.vercel.app
 ```
 
-Backend API URL:
+Backend API Base URL:
 
 ```txt
-TBD
+https://entropi-jfe-backend.onrender.com
+```
+
+Backend Health Check:
+
+```txt
+https://entropi-jfe-backend.onrender.com/health
 ```
 
 Database:
 
 ```txt
-TBD
+Supabase PostgreSQL
 ```
+
+Submission Code:
+
+```txt
+Ent-JFE-20/05/26
+```
+
 
 ## Additional Documentation
 
