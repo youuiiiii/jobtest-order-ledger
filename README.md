@@ -467,11 +467,6 @@ Database:
 Supabase PostgreSQL
 ```
 
-Submission Code:
-
-```txt
-Ent-JFE-20/05/26
-```
 
 
 ## Additional Documentation
