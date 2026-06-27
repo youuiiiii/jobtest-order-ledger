@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: entropi_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: entropi
+      POSTGRES_PASSWORD: entropi
+      POSTGRES_DB: ent_jfe
+    ports:
+      - "5432:5432"
+    volumes:
+      - entropi_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U entropi -d ent_jfe"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  entropi_pgdata:

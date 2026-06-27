@@ -1,0 +1,99 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum OrderStatus {
+  CREATED
+  PAID
+  FEE_CALCULATED
+  SHIPPED
+  DELIVERED
+  REFUNDED
+  SETTLED
+  FAILED
+}
+
+enum EventType {
+  OrderCreated
+  PaymentProcessing
+  PaymentConfirmed
+  PaymentFailed
+  FeeCalculated
+  OrderShipped
+  OrderDelivered
+  PaymentRefunded
+  SettlementProcessed
+}
+
+enum LedgerAccount {
+  order_balance
+  order_pending
+  payment_received
+  fees_owed
+  seller_payout
+}
+
+model Order {
+  id             String       @id
+  amount         Decimal      @db.Decimal(18, 4)
+  customerId     String
+  paymentMethod  String
+  status         OrderStatus  @default(CREATED)
+  version        Int          @default(0)
+  stripeChargeId String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  events         EventLog[]
+  ledgerEntries  LedgerEntry[]
+
+  @@index([status])
+  @@index([createdAt])
+}
+
+model EventLog {
+  id             String    @id @default(cuid())
+  aggregateId    String
+  eventType      EventType
+  payload        Json
+  version        Int
+  timestamp      DateTime  @default(now())
+  idempotencyKey String    @unique
+
+  order          Order     @relation(fields: [aggregateId], references: [id])
+
+  @@unique([aggregateId, version])
+  @@index([aggregateId, version])
+  @@index([eventType])
+  @@index([timestamp])
+}
+
+model LedgerEntry {
+  id        String        @id @default(cuid())
+  orderId   String
+  account   LedgerAccount
+  debit     Decimal?      @db.Decimal(18, 4)
+  credit    Decimal?      @db.Decimal(18, 4)
+  timestamp DateTime      @default(now())
+
+  order     Order         @relation(fields: [orderId], references: [id])
+
+  @@index([orderId])
+  @@index([account])
+  @@index([timestamp])
+}
+
+model Settlement {
+  id             String    @id @default(cuid())
+  settlementDate DateTime
+  amount         Decimal   @db.Decimal(18, 4)
+  idempotencyKey String    @unique
+  createdAt      DateTime  @default(now())
+
+  @@unique([settlementDate])
+  @@index([createdAt])
+}
