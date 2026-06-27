@@ -3,8 +3,13 @@ import { z } from "zod";
 import {
   calculateFees,
   dailySettlement,
+  deliverOrder,
+  recordPaymentFailure,
+  recordPaymentProcessing,
   recordOrder,
   recordPayment,
+  refundPayment,
+  shipOrder,
   verifyLedgerBalance
 } from "./order.service";
 import { prisma } from "../../db/prisma";
@@ -111,6 +116,12 @@ export async function orderRoutes(app: FastifyInstance) {
     }
 
     try {
+      await recordPaymentProcessing({
+        orderId: order.id,
+        amount: parsed.data.amount,
+        idempotencyKey: `${parsed.data.idempotencyKey}:processing`
+      });
+
       const payment = await processPayment({
         orderId: order.id,
         amount: parsed.data.amount,
@@ -128,6 +139,19 @@ export async function orderRoutes(app: FastifyInstance) {
         event
       });
     } catch (error) {
+      if (error instanceof Error && error.message === "CardDeclined") {
+        await recordPaymentFailure({
+          orderId: order.id,
+          amount: parsed.data.amount,
+          reason: error.message,
+          idempotencyKey: `${parsed.data.idempotencyKey}:failed`
+        });
+
+        return reply.status(402).send({
+          error: error.message
+        });
+      }
+
       return reply.status(400).send({
         error: error instanceof Error ? error.message : "Unknown error"
       });
@@ -153,6 +177,90 @@ export async function orderRoutes(app: FastifyInstance) {
 
       return reply.send({
         message: "Fees calculated",
+        event
+      });
+    } catch (error) {
+      return reply.status(400).send({
+        error: error instanceof Error ? error.message : "Unknown error"
+      });
+    }
+  });
+
+  app.post("/orders/:id/refund", async (request, reply) => {
+    const params = request.params as { id: string };
+    const parsed = mutationSchema.safeParse(request.body);
+
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: "Invalid request body",
+        details: parsed.error.flatten()
+      });
+    }
+
+    try {
+      const event = await refundPayment({
+        orderId: params.id,
+        idempotencyKey: parsed.data.idempotencyKey
+      });
+
+      return reply.send({
+        message: "Payment refunded",
+        event
+      });
+    } catch (error) {
+      return reply.status(400).send({
+        error: error instanceof Error ? error.message : "Unknown error"
+      });
+    }
+  });
+
+  app.post("/orders/:id/ship", async (request, reply) => {
+    const params = request.params as { id: string };
+    const parsed = mutationSchema.safeParse(request.body);
+
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: "Invalid request body",
+        details: parsed.error.flatten()
+      });
+    }
+
+    try {
+      const event = await shipOrder({
+        orderId: params.id,
+        idempotencyKey: parsed.data.idempotencyKey
+      });
+
+      return reply.send({
+        message: "Order shipped",
+        event
+      });
+    } catch (error) {
+      return reply.status(400).send({
+        error: error instanceof Error ? error.message : "Unknown error"
+      });
+    }
+  });
+
+  app.post("/orders/:id/deliver", async (request, reply) => {
+    const params = request.params as { id: string };
+    const parsed = mutationSchema.safeParse(request.body);
+
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: "Invalid request body",
+        details: parsed.error.flatten()
+      });
+    }
+
+    try {
+      const event = await deliverOrder({
+        orderId: params.id,
+        idempotencyKey: parsed.data.idempotencyKey
+      });
+
+      return reply.send({
+        message: "Order delivered",
         event
       });
     } catch (error) {

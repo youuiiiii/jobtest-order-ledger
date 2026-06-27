@@ -1,4 +1,5 @@
 import Decimal from "decimal.js";
+import { LedgerAccount, Prisma } from "@prisma/client";
 import { prisma } from "../../db/prisma";
 
 type RecordOrderInput = {
@@ -16,7 +17,25 @@ type RecordPaymentInput = {
   idempotencyKey: string;
 };
 
+type PaymentProcessingInput = {
+  orderId: string;
+  amount: string;
+  idempotencyKey: string;
+};
+
+type PaymentFailureInput = {
+  orderId: string;
+  amount: string;
+  reason: string;
+  idempotencyKey: string;
+};
+
 type CalculateFeesInput = {
+  orderId: string;
+  idempotencyKey: string;
+};
+
+type OrderMutationInput = {
   orderId: string;
   idempotencyKey: string;
 };
@@ -94,6 +113,73 @@ export async function recordOrder(input: RecordOrderInput) {
     });
 
     return event;
+  });
+}
+
+export async function recordPaymentProcessing(input: PaymentProcessingInput) {
+  const amount = new Decimal(input.amount);
+
+  if (amount.lte(0)) {
+    throw new Error("Amount must be greater than zero");
+  }
+
+  const existingEvent = await prisma.eventLog.findUnique({
+    where: {
+      idempotencyKey: input.idempotencyKey
+    }
+  });
+
+  if (existingEvent) {
+    return existingEvent;
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const order = await tx.order.findUnique({
+      where: {
+        id: input.orderId
+      }
+    });
+
+    if (!order) {
+      throw new Error("Order not found");
+    }
+
+    if (order.status !== "CREATED") {
+      throw new Error("Invalid transition: order is not ready for payment");
+    }
+
+    if (!new Decimal(order.amount.toString()).equals(amount)) {
+      throw new Error("Payment amount must match order amount");
+    }
+
+    const nextVersion = order.version + 1;
+    const updated = await tx.order.updateMany({
+      where: {
+        id: order.id,
+        version: order.version,
+        status: "CREATED"
+      },
+      data: {
+        version: nextVersion
+      }
+    });
+
+    if (updated.count !== 1) {
+      throw new Error("VersionConflict");
+    }
+
+    return tx.eventLog.create({
+      data: {
+        aggregateId: order.id,
+        eventType: "PaymentProcessing",
+        payload: {
+          orderId: order.id,
+          amount: toMoney(amount)
+        },
+        version: nextVersion,
+        idempotencyKey: input.idempotencyKey
+      }
+    });
   });
 }
 
@@ -186,6 +272,67 @@ export async function recordPayment(input: RecordPaymentInput) {
   });
 }
 
+export async function recordPaymentFailure(input: PaymentFailureInput) {
+  const amount = new Decimal(input.amount);
+
+  const existingEvent = await prisma.eventLog.findUnique({
+    where: {
+      idempotencyKey: input.idempotencyKey
+    }
+  });
+
+  if (existingEvent) {
+    return existingEvent;
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const order = await tx.order.findUnique({
+      where: {
+        id: input.orderId
+      }
+    });
+
+    if (!order) {
+      throw new Error("Order not found");
+    }
+
+    if (order.status !== "CREATED") {
+      throw new Error("Invalid transition: payment failure requires a payable order");
+    }
+
+    const nextVersion = order.version + 1;
+    const updated = await tx.order.updateMany({
+      where: {
+        id: order.id,
+        version: order.version,
+        status: "CREATED"
+      },
+      data: {
+        status: "FAILED",
+        version: nextVersion
+      }
+    });
+
+    if (updated.count !== 1) {
+      throw new Error("VersionConflict");
+    }
+
+    return tx.eventLog.create({
+      data: {
+        aggregateId: order.id,
+        eventType: "PaymentFailed",
+        payload: {
+          orderId: order.id,
+          amount: toMoney(amount),
+          reason: input.reason
+        },
+        version: nextVersion,
+        idempotencyKey: input.idempotencyKey
+      }
+    });
+  });
+}
+
 export async function calculateFees(input: CalculateFeesInput) {
   const existingEvent = await prisma.eventLog.findUnique({
     where: {
@@ -265,6 +412,186 @@ export async function calculateFees(input: CalculateFeesInput) {
   });
 }
 
+export async function refundPayment(input: OrderMutationInput) {
+  const existingEvent = await prisma.eventLog.findUnique({
+    where: {
+      idempotencyKey: input.idempotencyKey
+    }
+  });
+
+  if (existingEvent) {
+    return existingEvent;
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const order = await tx.order.findUnique({
+      where: {
+        id: input.orderId
+      }
+    });
+
+    if (!order) {
+      throw new Error("Order not found");
+    }
+
+    if (!["PAID", "FEE_CALCULATED"].includes(order.status)) {
+      throw new Error("Invalid transition: refund requires a paid unsettled order");
+    }
+
+    const amount = new Decimal(order.amount.toString());
+    const fee = amount.mul(FEE_RATE);
+    const nextVersion = order.version + 1;
+    const updated = await tx.order.updateMany({
+      where: {
+        id: order.id,
+        version: order.version,
+        status: order.status
+      },
+      data: {
+        status: "REFUNDED",
+        version: nextVersion
+      }
+    });
+
+    if (updated.count !== 1) {
+      throw new Error("VersionConflict");
+    }
+
+    const event = await tx.eventLog.create({
+      data: {
+        aggregateId: order.id,
+        eventType: "PaymentRefunded",
+        payload: {
+          orderId: order.id,
+          amount: toMoney(amount)
+        },
+        version: nextVersion,
+        idempotencyKey: input.idempotencyKey
+      }
+    });
+
+    const ledgerEntries: Prisma.LedgerEntryCreateManyInput[] = [
+      {
+        orderId: order.id,
+        account: LedgerAccount.customer_refund,
+        debit: toMoney(amount),
+        credit: null
+      },
+      {
+        orderId: order.id,
+        account: LedgerAccount.payment_received,
+        debit: null,
+        credit: toMoney(amount)
+      }
+    ];
+
+    if (order.status === "FEE_CALCULATED") {
+      ledgerEntries.push(
+        {
+          orderId: order.id,
+          account: LedgerAccount.payment_received,
+          debit: toMoney(fee),
+          credit: null
+        },
+        {
+          orderId: order.id,
+          account: LedgerAccount.fees_owed,
+          debit: null,
+          credit: toMoney(fee)
+        }
+      );
+    }
+
+    await tx.ledgerEntry.createMany({
+      data: ledgerEntries
+    });
+
+    return event;
+  });
+}
+
+export async function shipOrder(input: OrderMutationInput) {
+  return recordOrderStatusEvent({
+    ...input,
+    expectedStatuses: ["FEE_CALCULATED"],
+    nextStatus: "SHIPPED",
+    eventType: "OrderShipped",
+    errorMessage: "Invalid transition: shipping requires calculated fees"
+  });
+}
+
+export async function deliverOrder(input: OrderMutationInput) {
+  return recordOrderStatusEvent({
+    ...input,
+    expectedStatuses: ["SHIPPED"],
+    nextStatus: "DELIVERED",
+    eventType: "OrderDelivered",
+    errorMessage: "Invalid transition: delivery requires a shipped order"
+  });
+}
+
+async function recordOrderStatusEvent(input: OrderMutationInput & {
+  expectedStatuses: string[];
+  nextStatus: "SHIPPED" | "DELIVERED";
+  eventType: "OrderShipped" | "OrderDelivered";
+  errorMessage: string;
+}) {
+  const existingEvent = await prisma.eventLog.findUnique({
+    where: {
+      idempotencyKey: input.idempotencyKey
+    }
+  });
+
+  if (existingEvent) {
+    return existingEvent;
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const order = await tx.order.findUnique({
+      where: {
+        id: input.orderId
+      }
+    });
+
+    if (!order) {
+      throw new Error("Order not found");
+    }
+
+    if (!input.expectedStatuses.includes(order.status)) {
+      throw new Error(input.errorMessage);
+    }
+
+    const nextVersion = order.version + 1;
+    const updated = await tx.order.updateMany({
+      where: {
+        id: order.id,
+        version: order.version,
+        status: order.status
+      },
+      data: {
+        status: input.nextStatus,
+        version: nextVersion
+      }
+    });
+
+    if (updated.count !== 1) {
+      throw new Error("VersionConflict");
+    }
+
+    return tx.eventLog.create({
+      data: {
+        aggregateId: order.id,
+        eventType: input.eventType,
+        payload: {
+          orderId: order.id
+        },
+        version: nextVersion,
+        idempotencyKey: input.idempotencyKey
+      }
+    });
+  });
+}
+
 export async function dailySettlement(input: DailySettlementInput) {
   const existingSettlement = await prisma.settlement.findUnique({
     where: {
@@ -285,7 +612,9 @@ export async function dailySettlement(input: DailySettlementInput) {
   return prisma.$transaction(async (tx) => {
     const orders = await tx.order.findMany({
       where: {
-        status: "FEE_CALCULATED"
+        status: {
+          in: ["FEE_CALCULATED", "SHIPPED", "DELIVERED"]
+        }
       }
     });
 
