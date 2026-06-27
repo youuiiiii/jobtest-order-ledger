@@ -1,5 +1,13 @@
     import { buildApp } from "../src/app";
     import { prisma } from "../src/db/prisma";
+    import {
+    calculateFees,
+    recordOrder,
+    recordPayment,
+    verifyLedgerBalance
+    } from "../src/modules/orders/order.service";
+
+    jest.setTimeout(30000);
 
     describe("Financial event store and ledger flow", () => {
     const suffix = Date.now();
@@ -9,6 +17,9 @@
     const refundOrderId = `test_order_refund_${suffix}`;
     const shippingOrderId = `test_order_shipping_${suffix}`;
     const declinedOrderId = `test_order_declined_${suffix}`;
+    const concurrentPaymentOrderId = `test_order_payment_race_${suffix}`;
+    const orderId100 = `test_order_100_${suffix}`;
+    const orderId1000 = `test_order_1000_${suffix}`;
 
     const orderBody = {
         orderId,
@@ -403,17 +414,122 @@
         expect(response.statusCode).toBeGreaterThanOrEqual(400);
     });
 
+    test("concurrent recordPayment calls allow one success and reject the competing payment", async () => {
+        await recordOrder({
+        orderId: concurrentPaymentOrderId,
+        amount: "42.0000",
+        customerId: "cust_payment_race",
+        paymentMethod: "card",
+        idempotencyKey: `idem_payment_race_order_${suffix}`
+        });
+
+        const results = await Promise.allSettled([
+        recordPayment({
+            orderId: concurrentPaymentOrderId,
+            amount: "42.0000",
+            stripeChargeId: `ch_race_a_${suffix}`,
+            idempotencyKey: `idem_payment_race_a_${suffix}`
+        }),
+        recordPayment({
+            orderId: concurrentPaymentOrderId,
+            amount: "42.0000",
+            stripeChargeId: `ch_race_b_${suffix}`,
+            idempotencyKey: `idem_payment_race_b_${suffix}`
+        })
+        ]);
+
+        const fulfilled = results.filter((result) => result.status === "fulfilled");
+        const rejected = results.filter((result) => result.status === "rejected");
+
+        expect(fulfilled.length).toBe(1);
+        expect(rejected.length).toBe(1);
+        expect(["VersionConflict", "Invalid transition: order is not ready for payment"]).toContain(
+        (rejected[0] as PromiseRejectedResult).reason.message
+        );
+
+        const paymentEvents = await prisma.eventLog.findMany({
+        where: {
+            aggregateId: concurrentPaymentOrderId,
+            eventType: "PaymentConfirmed"
+        }
+        });
+
+        expect(paymentEvents.length).toBe(1);
+
+        const verify = await verifyLedgerBalance(concurrentPaymentOrderId);
+        expect(verify).toEqual({
+        orderId: concurrentPaymentOrderId,
+        balanced: true,
+        balance: "0.0000"
+        });
+    });
+
+    test.each([
+        {
+        amount: "1.0000",
+        expectedFee: "0.0300"
+        },
+        {
+        amount: "999999.9900",
+        expectedFee: "29999.9997"
+        },
+        {
+        amount: "10.0000",
+        expectedFee: "0.3000"
+        }
+    ])("calculates exact 3 percent fee for $amount", async ({ amount, expectedFee }) => {
+        const precisionOrderId = `test_order_precision_${amount.replace(".", "_")}_${suffix}`;
+
+        await recordOrder({
+        orderId: precisionOrderId,
+        amount,
+        customerId: `cust_precision_${amount}`,
+        paymentMethod: "card",
+        idempotencyKey: `idem_precision_order_${amount}_${suffix}`
+        });
+
+        await recordPayment({
+        orderId: precisionOrderId,
+        amount,
+        stripeChargeId: `ch_precision_${amount}_${suffix}`,
+        idempotencyKey: `idem_precision_pay_${amount}_${suffix}`
+        });
+
+        const event = await calculateFees({
+        orderId: precisionOrderId,
+        idempotencyKey: `idem_precision_fee_${amount}_${suffix}`
+        });
+
+        expect((event.payload as any).amount).toBe(amount);
+        expect((event.payload as any).fee).toBe(expectedFee);
+
+        const ledger = await prisma.ledgerEntry.findMany({
+        where: {
+            orderId: precisionOrderId
+        }
+        });
+
+        for (const entry of ledger) {
+        expect(entry.debit?.toString().split(".")[1]?.length ?? 0).toBeLessThanOrEqual(4);
+        expect(entry.credit?.toString().split(".")[1]?.length ?? 0).toBeLessThanOrEqual(4);
+        }
+
+        const verify = await verifyLedgerBalance(precisionOrderId);
+        expect(verify.balanced).toBe(true);
+        expect(verify.balance).toBe("0.0000");
+    });
+
     test("handles concurrent order creation", async () => {
-        const requests = Array.from({ length: 20 }).map((_, index) => {
+        const requests = Array.from({ length: 100 }).map((_, index) => {
         return app.inject({
             method: "POST",
             url: "/orders",
             payload: {
-            orderId: `${orderId2}_${index}`,
+            orderId: `${orderId100}_${index}`,
             amount: "10.0000",
             customerId: `cust_concurrent_${index}`,
             paymentMethod: "card",
-            idempotencyKey: `idem_order_concurrent_${suffix}_${index}`
+            idempotencyKey: `idem_order_100_${suffix}_${index}`
             }
         });
     });
@@ -425,11 +541,71 @@
         const count = await prisma.order.count({
         where: {
             id: {
-            startsWith: orderId2
+            startsWith: orderId100
             }
         }
         });
 
-        expect(count).toBe(20);
+        expect(count).toBe(100);
+    });
+
+    test("records 1000 orders within 10 seconds under batched concurrent load", async () => {
+        const startedAt = Date.now();
+        const responses = [];
+
+        for (let batchStart = 0; batchStart < 1000; batchStart += 100) {
+        const batch = await Promise.all(
+            Array.from({ length: 100 }).map((_, batchIndex) => {
+            const index = batchStart + batchIndex;
+            return app.inject({
+            method: "POST",
+            url: "/orders",
+            payload: {
+                orderId: `${orderId1000}_${index}`,
+                amount: "1.0000",
+                customerId: `cust_load_${index}`,
+                paymentMethod: "card",
+                idempotencyKey: `idem_order_1000_${suffix}_${index}`
+            }
+            });
+            })
+        );
+
+        responses.push(...batch);
+        }
+
+        const elapsedMs = Date.now() - startedAt;
+
+        expect(responses.every((response) => response.statusCode === 201)).toBe(true);
+        expect(elapsedMs).toBeLessThanOrEqual(10000);
+
+        const [orderCount, eventCount, ledgerCount] = await Promise.all([
+        prisma.order.count({
+            where: {
+            id: {
+                startsWith: orderId1000
+            }
+            }
+        }),
+        prisma.eventLog.count({
+            where: {
+            aggregateId: {
+                startsWith: orderId1000
+            },
+            eventType: "OrderCreated"
+            }
+        }),
+        prisma.ledgerEntry.count({
+            where: {
+            orderId: {
+                startsWith: orderId1000
+            }
+            }
+        })
+        ]);
+
+        expect(orderCount).toBe(1000);
+        expect(eventCount).toBe(1000);
+        expect(ledgerCount).toBe(2000);
     });
 });
