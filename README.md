@@ -1,7 +1,7 @@
-# Ent-JFE-20/05/26 — Financial Event Store and Ledger System
+# Ent-JFE-20/05/26 - Financial Event Store and Ledger System
 
 A fullstack financial order system built for the Junior Fullstack Engineer technical test.
-The system records immutable financial events, maintains a double-entry ledger, processes mock payments, calculates platform fees, performs settlement, and provides a seller dashboard for order and ledger monitoring.
+The system records immutable financial events, maintains a double-entry ledger, processes mock payments, calculates platform fees, handles refunds, supports fulfillment events, performs per-day settlement, and provides a seller dashboard for order and ledger monitoring.
 
 ## Tech Stack
 
@@ -15,14 +15,14 @@ The system records immutable financial events, maintains a double-entry ledger, 
 
 ### Frontend
 
-* Next.js 14
+* Next.js
 * TypeScript
 * Tailwind CSS
 
 ### Infrastructure
 
 * Docker Compose for local PostgreSQL
-* Prisma migration for database schema
+* Prisma migrations for database schema
 
 ## Main Features
 
@@ -31,44 +31,59 @@ The system records immutable financial events, maintains a double-entry ledger, 
 * Decimal-based money handling with `Decimal(18,4)`
 * Idempotency key enforcement for financial mutations
 * Mock Stripe payment processor
+* Payment processing, confirmation, and failure events
 * 3% platform fee calculation
-* Daily settlement processing
+* Refund accounting
+* Shipping and delivery audit events
+* Per-day settlement processing
+* Settlement idempotency and same-date race handling
 * Ledger balance verification
-* Seller dashboard with live backend data
-* Backend unit/integration tests
+* Interactive seller dashboard with live backend data
+* Backend unit/integration/load-oriented tests
 
 ## Project Structure
 
 ```txt
 .
-├── apps
-│   ├── backend
-│   │   ├── prisma
-│   │   ├── src
-│   │   └── tests
-│   └── frontend
-│       └── app
-├── docs
-│   ├── ARCHITECTURE.md
-│   ├── CONCURRENCY.md
-│   ├── FINANCIAL_RULES.md
-│   └── CODE_REVIEW.md
-├── docker-compose.yml
-└── README.md
+|-- apps
+|   |-- backend
+|   |   |-- prisma
+|   |   |-- src
+|   |   `-- tests
+|   `-- frontend
+|       `-- app
+|-- docs
+|   |-- ARCHITECTURE.md
+|   |-- CONCURRENCY.md
+|   |-- FINANCIAL_RULES.md
+|   `-- CODE_REVIEW.md
+|-- docker-compose.yml
+`-- README.md
 ```
 
 ## Financial Flow
 
-The main order flow is:
+The main successful order flow is:
 
 ```txt
 OrderCreated
-→ PaymentConfirmed
-→ FeeCalculated
-→ SettlementProcessed
+-> PaymentProcessing
+-> PaymentConfirmed
+-> FeeCalculated
+-> OrderShipped
+-> OrderDelivered
+-> SettlementProcessed
 ```
 
-Each mutation writes an event to the event store and creates balanced ledger entries.
+Failure/refund branches are also supported:
+
+```txt
+PaymentProcessing -> PaymentFailed
+PaymentConfirmed  -> PaymentRefunded
+FeeCalculated     -> PaymentRefunded
+```
+
+Each financial mutation writes an event to the event store and creates balanced ledger entries when money moves.
 
 ## Ledger Rules
 
@@ -86,20 +101,38 @@ Example for a 100.0000 order:
 
 ```txt
 OrderCreated:
-Debit  order_balance   100.0000
-Credit order_pending   100.0000
+Debit  order_balance    100.0000
+Credit order_pending    100.0000
 
 PaymentConfirmed:
 Debit  payment_received 100.0000
 Credit order_balance    100.0000
 
 FeeCalculated:
-Debit  fees_owed         3.0000
-Credit payment_received  3.0000
+Debit  fees_owed          3.0000
+Credit payment_received   3.0000
 
 SettlementProcessed:
 Debit  seller_payout     97.0000
 Credit payment_received  97.0000
+```
+
+Refund after payment:
+
+```txt
+PaymentRefunded:
+Debit  customer_refund   100.0000
+Credit payment_received  100.0000
+```
+
+Refund after fee calculation also reverses the fee:
+
+```txt
+PaymentRefunded:
+Debit  customer_refund   100.0000
+Credit payment_received  100.0000
+Debit  payment_received    3.0000
+Credit fees_owed           3.0000
 ```
 
 ## API Endpoints
@@ -143,6 +176,8 @@ Example body:
 }
 ```
 
+The payment route records `PaymentProcessing` before calling the Stripe mock. A successful mock charge records `PaymentConfirmed`; a declined mock card records `PaymentFailed`.
+
 ### Calculate Fee
 
 ```txt
@@ -153,8 +188,49 @@ Example body:
 
 ```json
 {
-  "amount": "100.0000",
   "idempotencyKey": "idem_fee_001"
+}
+```
+
+### Refund Order
+
+```txt
+POST /orders/:id/refund
+```
+
+Example body:
+
+```json
+{
+  "idempotencyKey": "idem_refund_001"
+}
+```
+
+### Ship Order
+
+```txt
+POST /orders/:id/ship
+```
+
+Example body:
+
+```json
+{
+  "idempotencyKey": "idem_ship_001"
+}
+```
+
+### Deliver Order
+
+```txt
+POST /orders/:id/deliver
+```
+
+Example body:
+
+```json
+{
+  "idempotencyKey": "idem_deliver_001"
 }
 ```
 
@@ -184,6 +260,8 @@ Example body:
   "idempotencyKey": "idem_settle_2026_06_27"
 }
 ```
+
+Settlement uses a UTC day window: orders with `createdAt >= settlementDateT00:00:00.000Z` and `< next day` are eligible. Same-date settlement requests are protected by the unique `settlementDate` constraint.
 
 ### Verify Ledger Balance
 
@@ -276,15 +354,16 @@ npm test
 The test suite covers:
 
 * health route
-* order creation
-* idempotent order creation
-* payment confirmation
-* payment idempotency
-* fee calculation
+* order creation and idempotent retries
+* payment processing, confirmation, failure, and idempotency
+* fee calculation and decimal precision edge cases
+* refund accounting
+* shipping and delivery transitions
 * ledger balance verification
-* settlement idempotency
-* invalid duplicate payment prevention
-* concurrent order creation
+* settlement idempotency, per-day windows, and same-date concurrency
+* duplicate payment prevention
+* 100 concurrent order creation
+* 1,000 order load scenario under batched concurrent requests
 
 ## Build
 
@@ -312,11 +391,12 @@ The frontend dashboard displays:
 * platform fee
 * seller payout
 * Stripe mock charge ID
+* event timeline
 * ledger audit trail
 * running balance
 * ledger balance verification
 
-The dashboard fetches live data from the backend API.
+The dashboard can create orders and trigger pay, fee, refund, ship, deliver, and settle actions against the backend API. It also supports auto refresh for live monitoring.
 
 ## Concurrency and Idempotency
 
@@ -324,9 +404,9 @@ All financial mutation endpoints require an `idempotencyKey`.
 
 This prevents duplicate operations when the same request is retried.
 
-Database transactions are used so that event logs, ledger entries, and order updates are written atomically. If one write fails, the whole operation fails.
+Database transactions are used so that event logs, ledger entries, and order updates are written atomically. If one write fails, the whole mutation fails.
 
-Order versioning is used to maintain event ordering and prevent invalid state transitions.
+Order versioning is used to maintain event ordering and prevent invalid state transitions. Settlement uses both `idempotencyKey` and unique `settlementDate` checks to prevent same-day duplicate settlement records.
 
 ## Financial Precision
 
@@ -337,7 +417,7 @@ The system avoids unsafe floating-point arithmetic for financial calculations.
 The platform fee is calculated as:
 
 ```txt
-fee = order amount × 3%
+fee = order amount * 3%
 seller payout = order amount - fee
 ```
 

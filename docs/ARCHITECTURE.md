@@ -1,27 +1,45 @@
 # Architecture
 
 This project is a monorepo with a Fastify backend, PostgreSQL database, Prisma
-ORM, and a Next.js dashboard. The current implementation focuses on the
-financial backend foundation first, with an initial static frontend dashboard.
+ORM, and a Next.js seller dashboard. The backend is organized around financial
+events, double-entry ledger rows, state transitions, and idempotent mutations.
 
 ## Components
 
 ## Backend API
 
-Fastify exposes the current order and ledger workflow:
+Fastify exposes the current order, ledger, fulfillment, refund, and settlement
+workflow:
 
 - `GET /health`
 - `POST /orders`
 - `POST /orders/:id/pay`
 - `POST /orders/:id/fees`
+- `POST /orders/:id/refund`
+- `POST /orders/:id/ship`
+- `POST /orders/:id/deliver`
 - `GET /orders/:id`
 - `GET /orders/:id/ledger`
 - `POST /settle`
 - `GET /verify-ledger/:id`
 
-The route layer validates request bodies with Zod, calls the financial service,
-and returns clear error responses for invalid input, invalid state transitions,
-and missing orders.
+The route layer validates request bodies with Zod, calls domain services, and
+returns clear error responses for invalid input, missing orders, invalid state
+transitions, and declined mock payments.
+
+## Backend Modules
+
+Order domain logic is split by responsibility:
+
+- `order-create.service.ts` records new orders and initial ledger rows.
+- `payment.service.ts` records payment processing, confirmation, and failure.
+- `fee.service.ts` calculates platform fees.
+- `refund.service.ts` records customer refunds and fee reversals.
+- `fulfillment.service.ts` records shipping and delivery state transitions.
+- `settlement.service.ts` processes per-day settlement.
+- `ledger.service.ts` verifies order ledger balances.
+- `money.ts` centralizes Decimal money helpers.
+- `order.service.ts` re-exports the public service API used by routes and tests.
 
 ## Database
 
@@ -37,11 +55,16 @@ Prisma is used for schema management and database access.
 ## Event Store
 
 `EventLog` stores immutable business events for each order aggregate. The
-currently implemented events are:
+implemented events are:
 
 - `OrderCreated`
+- `PaymentProcessing`
 - `PaymentConfirmed`
+- `PaymentFailed`
 - `FeeCalculated`
+- `OrderShipped`
+- `OrderDelivered`
+- `PaymentRefunded`
 - `SettlementProcessed`
 
 Each event stores:
@@ -54,8 +77,7 @@ Each event stores:
 - `idempotencyKey`
 
 The event log is designed so a reviewer can inspect what happened to an order in
-sequence. Replay support is not implemented yet, but the schema keeps enough
-information to support it later.
+sequence. Each order event version is unique per aggregate.
 
 ## Ledger
 
@@ -67,27 +89,52 @@ Implemented entries:
 - Order created: debit `order_balance`, credit `order_pending`
 - Payment confirmed: debit `payment_received`, credit `order_balance`
 - Fee calculated: debit `fees_owed`, credit `payment_received`
+- Payment refunded: debit `customer_refund`, credit `payment_received`
+- Fee reversal on refund: debit `payment_received`, credit `fees_owed`
 - Settlement processed: debit `seller_payout`, credit `payment_received`
+
+Shipping and delivery are audit/state events only and do not move money.
 
 The database includes a check constraint so a ledger row cannot contain both a
 debit and credit, and cannot contain neither.
 
+## Settlement
+
+Settlement is processed per UTC date window. A request for `YYYY-MM-DD` selects
+eligible orders with:
+
+```txt
+createdAt >= YYYY-MM-DDT00:00:00.000Z
+createdAt < next-dayT00:00:00.000Z
+```
+
+Eligible statuses are:
+
+- `FEE_CALCULATED`
+- `SHIPPED`
+- `DELIVERED`
+
+Settlement is idempotent by `idempotencyKey` and protected from same-date races
+by the unique `Settlement.settlementDate` constraint. If another request wins the
+same-date race, the service returns the existing settlement.
+
 ## Frontend
 
-The current Next.js dashboard is an initial static UI for:
+The Next.js dashboard provides:
 
-- order status
-- payment summary
-- fee and payout values
-- ledger audit trail
+- order creation
+- order loading by ID
+- pay, fee, refund, ship, deliver, and settle actions
+- order summary cards
+- event timeline
+- ledger audit trail with running balance
+- auto refresh for live monitoring
 
-The frontend does not call the backend API yet. The next frontend step is to add
-API fetching, loading states, error states, and forms for order/payment actions.
+The frontend is split into smaller components under `apps/frontend/app/components`
+with shared API, date, money, and type helpers under `app/lib` and `app/types.ts`.
 
 ## Current Gaps
 
-- Refund, shipping, and delivery flows are not implemented yet.
-- The dashboard is still static.
-- Database-backed integration tests still need to cover idempotency,
-  concurrency, decimal precision, settlement, and ledger balance behavior.
-- Deployment configuration is not complete yet.
+- Production deployment configuration is not complete yet.
+- Frontend actions compile and call the backend API, but manual browser QA should
+  still be performed before submission.
