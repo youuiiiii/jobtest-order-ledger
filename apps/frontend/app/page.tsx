@@ -1,70 +1,24 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-
-type EventLog = {
-  id: string;
-  aggregateId: string;
-  eventType: string;
-  payload: Record<string, unknown>;
-  version: number;
-  timestamp: string;
-  idempotencyKey: string;
-};
-
-type LedgerEntry = {
-  id: string;
-  orderId: string;
-  account: string;
-  debit: string | null;
-  credit: string | null;
-  timestamp: string;
-};
-
-type Order = {
-  id: string;
-  amount: string;
-  customerId: string;
-  paymentMethod: string;
-  status: string;
-  version: number;
-  stripeChargeId: string | null;
-  createdAt: string;
-  updatedAt: string;
-  events: EventLog[];
-  ledgerEntries: LedgerEntry[];
-};
-
-type VerifyLedger = {
-  orderId: string;
-  balanced: boolean;
-  balance: string;
-};
-
-const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:4000";
-
-function toUnits(value: string | null | undefined): number {
-  if (!value) return 0;
-
-  const [wholePart, decimalPart = ""] = value.split(".");
-  const normalizedDecimal = decimalPart.padEnd(4, "0").slice(0, 4);
-
-  return Number(wholePart) * 10000 + Number(normalizedDecimal);
-}
-
-function formatUnits(units: number): string {
-  const sign = units < 0 ? "-" : "";
-  const abs = Math.abs(units);
-  const whole = Math.floor(abs / 10000);
-  const decimal = String(abs % 10000).padStart(4, "0");
-
-  return `${sign}${whole}.${decimal}`;
-}
-
-function formatDecimal(value: string | null | undefined): string {
-  return formatUnits(toUnits(value));
-}
+import { CreateOrderForm } from "./components/create-order-form";
+import { EventTimeline } from "./components/event-timeline";
+import { LedgerTable } from "./components/ledger-table";
+import { OrderActions } from "./components/order-actions";
+import { OrderSummaryCard } from "./components/order-summary-card";
+import { PaymentProcessorCard } from "./components/payment-processor-card";
+import { SettlementPanel } from "./components/settlement-panel";
+import { StatusMetrics } from "./components/status-metrics";
+import {
+  API_BASE_URL,
+  createOrderPayload,
+  loadOrderData,
+  nextIdempotencyKey,
+  postJson
+} from "./lib/api";
+import { today } from "./lib/date";
+import { formatDecimal, formatUnits, toUnits } from "./lib/money";
+import type { CreateOrderDraft, LedgerEntry, Order, VerifyLedger } from "./types";
 
 function findEvent(order: Order | null, eventType: string) {
   return order?.events.find((event) => event.eventType === eventType);
@@ -76,80 +30,149 @@ export default function Home() {
   const [ledger, setLedger] = useState<LedgerEntry[]>([]);
   const [verify, setVerify] = useState<VerifyLedger | null>(null);
   const [loading, setLoading] = useState(false);
+  const [actionLoading, setActionLoading] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
+  const [successMessage, setSuccessMessage] = useState("");
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [settlementDate, setSettlementDate] = useState(today);
+  const [draft, setDraft] = useState<CreateOrderDraft>({
+    orderId: "ord_001",
+    amount: "100.0000",
+    customerId: "cust_001",
+    paymentMethod: "card"
+  });
 
-  async function loadOrder(targetOrderId = orderId) {
-    setLoading(true);
+  async function loadOrder(targetOrderId = orderId, quiet = false) {
+    if (!targetOrderId.trim()) return;
+
+    if (!quiet) {
+      setLoading(true);
+      setSuccessMessage("");
+    }
     setErrorMessage("");
 
     try {
-      const [orderResponse, ledgerResponse, verifyResponse] =
-        await Promise.all([
-          fetch(`${API_BASE_URL}/orders/${targetOrderId}`),
-          fetch(`${API_BASE_URL}/orders/${targetOrderId}/ledger`),
-          fetch(`${API_BASE_URL}/verify-ledger/${targetOrderId}`)
-        ]);
+      const data = await loadOrderData(targetOrderId);
 
-      if (!orderResponse.ok) {
-        throw new Error(`Order ${targetOrderId} not found`);
-      }
-
-      if (!ledgerResponse.ok) {
-        throw new Error("Failed to load ledger");
-      }
-
-      if (!verifyResponse.ok) {
-        throw new Error("Failed to verify ledger");
-      }
-
-      const orderData = (await orderResponse.json()) as Order;
-      const ledgerData = (await ledgerResponse.json()) as {
-        orderId: string;
-        ledger: LedgerEntry[];
-      };
-      const verifyData = (await verifyResponse.json()) as VerifyLedger;
-
-      setOrder(orderData);
-      setLedger(ledgerData.ledger);
-      setVerify(verifyData);
+      setOrder(data.order);
+      setLedger(data.ledger);
+      setVerify(data.verify);
     } catch (error) {
-      setOrder(null);
-      setLedger([]);
-      setVerify(null);
+      if (!quiet) {
+        setOrder(null);
+        setLedger([]);
+        setVerify(null);
+      }
       setErrorMessage(error instanceof Error ? error.message : "Unknown error");
     } finally {
-      setLoading(false);
+      if (!quiet) setLoading(false);
     }
+  }
+
+  async function sendMutation(
+    label: string,
+    url: string,
+    payload: Record<string, string>,
+    nextOrderId = orderId
+  ) {
+    setActionLoading(label);
+    setErrorMessage("");
+    setSuccessMessage("");
+
+    try {
+      await postJson(url, payload);
+      setSuccessMessage(`${label} completed`);
+      setOrderId(nextOrderId);
+      await loadOrder(nextOrderId, true);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "Unknown error");
+    } finally {
+      setActionLoading("");
+    }
+  }
+
+  async function createOrder() {
+    const payload = createOrderPayload(draft);
+    await sendMutation("Create order", `${API_BASE_URL}/orders`, payload, payload.orderId);
+  }
+
+  async function runOrderAction(action: string) {
+    if (!order) return;
+
+    const idempotencyKey = nextIdempotencyKey(action, order.id);
+    const base = `${API_BASE_URL}/orders/${order.id}`;
+    const actions: Record<string, { label: string; url: string; payload: Record<string, string> }> = {
+      pay: {
+        label: "Pay",
+        url: `${base}/pay`,
+        payload: { amount: order.amount, idempotencyKey }
+      },
+      fees: {
+        label: "Fees",
+        url: `${base}/fees`,
+        payload: { idempotencyKey }
+      },
+      refund: {
+        label: "Refund",
+        url: `${base}/refund`,
+        payload: { idempotencyKey }
+      },
+      ship: {
+        label: "Ship",
+        url: `${base}/ship`,
+        payload: { idempotencyKey }
+      },
+      deliver: {
+        label: "Deliver",
+        url: `${base}/deliver`,
+        payload: { idempotencyKey }
+      }
+    };
+
+    const selected = actions[action];
+    await sendMutation(selected.label, selected.url, selected.payload, order.id);
+  }
+
+  async function settleOrders() {
+    await sendMutation("Settle day", `${API_BASE_URL}/settle`, {
+      settlementDate,
+      idempotencyKey: nextIdempotencyKey("settle", settlementDate)
+    });
   }
 
   useEffect(() => {
     loadOrder("ord_001");
   }, []);
 
+  useEffect(() => {
+    if (!autoRefresh || !orderId.trim()) return;
+
+    const timer = window.setInterval(() => {
+      loadOrder(orderId, true);
+    }, 5000);
+
+    return () => window.clearInterval(timer);
+  }, [autoRefresh, orderId]);
+
   const summary = useMemo(() => {
     const amount = order?.amount ?? "0.0000";
-
-    const feeEntry = ledger.find(
-      (entry) => entry.account === "fees_owed" && entry.debit
-    );
-
-    const payoutEntry = ledger.find(
-      (entry) => entry.account === "seller_payout" && entry.debit
-    );
-
-    const fee = feeEntry?.debit ?? "0.0000";
-
+    const fee = ledger.find((entry) => entry.account === "fees_owed" && entry.debit)
+      ?.debit ?? "0.0000";
     const payout =
-      payoutEntry?.debit ??
-      formatUnits(toUnits(amount) - toUnits(fee));
-
+      ledger.find((entry) => entry.account === "seller_payout" && entry.debit)
+        ?.debit ?? formatUnits(toUnits(amount) - toUnits(fee));
     const paymentConfirmed = Boolean(findEvent(order, "PaymentConfirmed"));
+    const paymentFailed = Boolean(findEvent(order, "PaymentFailed"));
 
     return {
       amount: formatDecimal(amount),
       fee: formatDecimal(fee),
       payout: formatDecimal(payout),
-      paymentStatus: paymentConfirmed ? "Confirmed" : "Pending"
+      paymentStatus: paymentFailed
+        ? "Failed"
+        : paymentConfirmed
+          ? "Confirmed"
+          : "Pending"
     };
   }, [order, ledger]);
 
@@ -165,9 +188,9 @@ export default function Home() {
       detail: verify?.balanced ? "debits = credits" : "not balanced"
     },
     {
-      label: "Fee rate",
-      value: "3%",
-      detail: "Decimal(18,4)"
+      label: "Events",
+      value: String(order?.events.length ?? 0),
+      detail: autoRefresh ? "auto refresh on" : "manual refresh"
     },
     {
       label: "Settlement",
@@ -176,11 +199,11 @@ export default function Home() {
     }
   ];
 
-  let runningBalance = 0;
+  const actionDisabled = !order || Boolean(actionLoading);
 
   return (
     <main className="min-h-screen bg-neutral-100 text-neutral-950">
-      <div className="mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-5 sm:px-6 lg:px-8">
+      <div className="mx-auto flex w-full max-w-7xl flex-col gap-5 px-4 py-5 sm:px-6 lg:px-8">
         <header className="flex flex-col gap-4 border-b border-neutral-300 pb-5 lg:flex-row lg:items-end lg:justify-between">
           <div>
             <p className="text-sm font-semibold uppercase tracking-wide text-emerald-700">
@@ -192,7 +215,7 @@ export default function Home() {
           </div>
 
           <div className="flex flex-col gap-3">
-            <div className="flex gap-2">
+            <div className="flex flex-col gap-2 sm:flex-row">
               <input
                 value={orderId}
                 onChange={(event) => setOrderId(event.target.value)}
@@ -201,26 +224,22 @@ export default function Home() {
               />
               <button
                 onClick={() => loadOrder(orderId)}
-                className="border border-neutral-950 bg-neutral-950 px-4 py-2 text-sm font-semibold text-white"
+                className="border border-neutral-950 bg-neutral-950 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+                disabled={loading}
               >
                 {loading ? "Loading..." : "Load"}
               </button>
+              <label className="flex items-center gap-2 border border-neutral-300 bg-white px-3 py-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={autoRefresh}
+                  onChange={(event) => setAutoRefresh(event.target.checked)}
+                />
+                Auto
+              </label>
             </div>
 
-            <div className="grid grid-cols-2 gap-2 text-sm sm:grid-cols-4">
-              {metrics.map((metric) => (
-                <section
-                  key={metric.label}
-                  className="border border-neutral-300 bg-white p-3"
-                >
-                  <p className="text-neutral-500">{metric.label}</p>
-                  <p className="mt-1 text-xl font-semibold">{metric.value}</p>
-                  <p className="mt-1 text-xs text-neutral-500">
-                    {metric.detail}
-                  </p>
-                </section>
-              ))}
-            </div>
+            <StatusMetrics metrics={metrics} />
           </div>
         </header>
 
@@ -230,130 +249,39 @@ export default function Home() {
           </section>
         ) : null}
 
-        <section className="grid gap-5 lg:grid-cols-[360px_1fr]">
+        {successMessage ? (
+          <section className="border border-emerald-300 bg-emerald-50 p-4 text-sm text-emerald-800">
+            {successMessage}
+          </section>
+        ) : null}
+
+        <section className="grid gap-5 xl:grid-cols-[380px_1fr]">
           <aside className="flex flex-col gap-5">
-            <section className="border border-neutral-300 bg-white p-5">
-              <div className="flex items-start justify-between gap-4">
-                <div>
-                  <p className="text-sm text-neutral-500">Order</p>
-                  <h2 className="mt-1 text-xl font-semibold">
-                    {order?.id ?? "No order loaded"}
-                  </h2>
-                </div>
-                <span className="border border-emerald-300 bg-emerald-50 px-2 py-1 text-xs font-semibold text-emerald-800">
-                  {order?.status ?? "-"}
-                </span>
-              </div>
-
-              <dl className="mt-6 grid grid-cols-2 gap-4 text-sm">
-                <div>
-                  <dt className="text-neutral-500">Amount</dt>
-                  <dd className="mt-1 font-mono text-lg">${summary.amount}</dd>
-                </div>
-                <div>
-                  <dt className="text-neutral-500">Fee</dt>
-                  <dd className="mt-1 font-mono text-lg">${summary.fee}</dd>
-                </div>
-                <div>
-                  <dt className="text-neutral-500">Payout</dt>
-                  <dd className="mt-1 font-mono text-lg">${summary.payout}</dd>
-                </div>
-                <div>
-                  <dt className="text-neutral-500">Payment</dt>
-                  <dd className="mt-1 text-lg font-medium">
-                    {summary.paymentStatus}
-                  </dd>
-                </div>
-              </dl>
-            </section>
-
-            <section className="border border-neutral-300 bg-white p-5">
-              <h2 className="text-base font-semibold">Payment processor</h2>
-              <dl className="mt-4 space-y-3 text-sm">
-                <div className="flex justify-between gap-3">
-                  <dt className="text-neutral-500">Customer</dt>
-                  <dd className="font-mono">{order?.customerId ?? "-"}</dd>
-                </div>
-                <div className="flex justify-between gap-3">
-                  <dt className="text-neutral-500">Charge</dt>
-                  <dd className="max-w-44 truncate font-mono">
-                    {order?.stripeChargeId ?? "-"}
-                  </dd>
-                </div>
-                <div className="flex justify-between gap-3">
-                  <dt className="text-neutral-500">Idempotency</dt>
-                  <dd className="font-medium text-emerald-700">enforced</dd>
-                </div>
-              </dl>
-            </section>
+            <CreateOrderForm
+              draft={draft}
+              loading={actionLoading === "Create order"}
+              onChange={setDraft}
+              onSubmit={createOrder}
+            />
+            <OrderSummaryCard order={order} summary={summary} />
+            <OrderActions
+              disabled={actionDisabled}
+              loadingAction={actionLoading}
+              onAction={runOrderAction}
+            />
+            <SettlementPanel
+              date={settlementDate}
+              loading={actionLoading === "Settle day"}
+              onDateChange={setSettlementDate}
+              onSettle={settleOrders}
+            />
+            <PaymentProcessorCard order={order} />
           </aside>
 
-          <section className="border border-neutral-300 bg-white">
-            <div className="flex flex-col gap-1 border-b border-neutral-300 p-5 sm:flex-row sm:items-end sm:justify-between">
-              <div>
-                <h2 className="text-xl font-semibold">Ledger audit trail</h2>
-                <p className="mt-1 text-sm text-neutral-500">
-                  Every mutation creates balanced debit and credit entries.
-                </p>
-              </div>
-              <p className="font-mono text-sm text-emerald-700">
-                balance: {verify?.balance ?? "0.0000"}
-              </p>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[720px] border-collapse text-left text-sm">
-                <thead className="bg-neutral-50 text-neutral-500">
-                  <tr>
-                    <th className="px-5 py-3 font-medium">Account</th>
-                    <th className="px-5 py-3 text-right font-medium">Debit</th>
-                    <th className="px-5 py-3 text-right font-medium">Credit</th>
-                    <th className="px-5 py-3 text-right font-medium">
-                      Running balance
-                    </th>
-                  </tr>
-                </thead>
-
-                <tbody>
-                  {ledger.map((entry) => {
-                    runningBalance +=
-                      toUnits(entry.debit) - toUnits(entry.credit);
-
-                    return (
-                      <tr
-                        key={entry.id}
-                        className="border-t border-neutral-200"
-                      >
-                        <td className="px-5 py-4 font-medium">
-                          {entry.account}
-                        </td>
-                        <td className="px-5 py-4 text-right font-mono">
-                          {entry.debit ? formatDecimal(entry.debit) : "-"}
-                        </td>
-                        <td className="px-5 py-4 text-right font-mono">
-                          {entry.credit ? formatDecimal(entry.credit) : "-"}
-                        </td>
-                        <td className="px-5 py-4 text-right font-mono">
-                          {formatUnits(runningBalance)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-
-                  {ledger.length === 0 ? (
-                    <tr>
-                      <td
-                        colSpan={4}
-                        className="px-5 py-8 text-center text-neutral-500"
-                      >
-                        No ledger entries loaded.
-                      </td>
-                    </tr>
-                  ) : null}
-                </tbody>
-              </table>
-            </div>
-          </section>
+          <div className="flex flex-col gap-5">
+            <EventTimeline order={order} />
+            <LedgerTable ledger={ledger} verify={verify} />
+          </div>
         </section>
       </div>
     </main>
