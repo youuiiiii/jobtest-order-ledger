@@ -7,7 +7,15 @@ type LedgerTableProps = {
 };
 
 export function LedgerTable({ ledger, verify }: LedgerTableProps) {
-  let runningBalance = 0;
+  const rows = ledger.reduce<{ entry: LedgerEntry; runningBalance: number }[]>(
+    (all, entry) => {
+      const before = all.at(-1)?.runningBalance ?? 0;
+      const change = toUnits(entry.debit) - toUnits(entry.credit);
+
+      return [...all, { entry, runningBalance: before + change }];
+    },
+    []
+  );
 
   return (
     <section className="border border-neutral-300 bg-white">
@@ -37,9 +45,7 @@ export function LedgerTable({ ledger, verify }: LedgerTableProps) {
           </thead>
 
           <tbody>
-            {ledger.map((entry) => {
-              runningBalance += toUnits(entry.debit) - toUnits(entry.credit);
-
+            {rows.map(({ entry, runningBalance }) => {
               return (
                 <tr key={entry.id} className="border-t border-neutral-200">
                   <td className="px-5 py-4 font-medium">{entry.account}</td>

@@ -1,225 +1,130 @@
 import Decimal from "decimal.js";
+import type { Order } from "@prisma/client";
 import { prisma } from "../../db/prisma";
-import { toMoney } from "./money";
+import { processPayment, StripeError } from "../payments/stripe.mock";
+import { conflict, notFound } from "./errors";
+import { parseAmount, toMoney } from "./money";
+import { applyTransition, findReplay } from "./order-transition";
 import type {
+  PayOrderInput,
   PaymentFailureInput,
   PaymentProcessingInput,
   RecordPaymentInput
 } from "./order.types";
 
+function requireOrderAmount(order: Order, amount: Decimal) {
+  if (!new Decimal(order.amount.toString()).equals(amount)) {
+    throw conflict("Payment amount must match order amount");
+  }
+}
+
 export async function recordPaymentProcessing(input: PaymentProcessingInput) {
-  const amount = new Decimal(input.amount);
+  const amount = parseAmount(input.amount);
 
-  if (amount.lte(0)) {
-    throw new Error("Amount must be greater than zero");
-  }
-
-  const existingEvent = await prisma.eventLog.findUnique({
-    where: {
-      idempotencyKey: input.idempotencyKey
+  return applyTransition({
+    ...input,
+    eventType: "PaymentProcessing",
+    from: ["CREATED"],
+    invalidMessage: "order is not ready for payment",
+    build: (order) => {
+      requireOrderAmount(order, amount);
+      return { payload: { amount: toMoney(amount) } };
     }
-  });
-
-  if (existingEvent) {
-    return existingEvent;
-  }
-
-  return prisma.$transaction(async (tx) => {
-    const order = await tx.order.findUnique({
-      where: {
-        id: input.orderId
-      }
-    });
-
-    if (!order) {
-      throw new Error("Order not found");
-    }
-
-    if (order.status !== "CREATED") {
-      throw new Error("Invalid transition: order is not ready for payment");
-    }
-
-    if (!new Decimal(order.amount.toString()).equals(amount)) {
-      throw new Error("Payment amount must match order amount");
-    }
-
-    const nextVersion = order.version + 1;
-    const updated = await tx.order.updateMany({
-      where: {
-        id: order.id,
-        version: order.version,
-        status: "CREATED"
-      },
-      data: {
-        version: nextVersion
-      }
-    });
-
-    if (updated.count !== 1) {
-      throw new Error("VersionConflict");
-    }
-
-    return tx.eventLog.create({
-      data: {
-        aggregateId: order.id,
-        eventType: "PaymentProcessing",
-        payload: {
-          orderId: order.id,
-          amount: toMoney(amount)
-        },
-        version: nextVersion,
-        idempotencyKey: input.idempotencyKey
-      }
-    });
   });
 }
 
 export async function recordPayment(input: RecordPaymentInput) {
-  const amount = new Decimal(input.amount);
+  const { stripeChargeId } = input;
+  const amount = parseAmount(input.amount);
 
-  if (amount.lte(0)) {
-    throw new Error("Amount must be greater than zero");
-  }
-
-  const existingEvent = await prisma.eventLog.findUnique({
-    where: {
-      idempotencyKey: input.idempotencyKey
+  return applyTransition({
+    ...input,
+    eventType: "PaymentConfirmed",
+    from: ["CREATED"],
+    to: "PAID",
+    invalidMessage: "order is not ready for payment",
+    build: (order) => {
+      requireOrderAmount(order, amount);
+      return {
+        payload: { amount: toMoney(amount), stripeChargeId },
+        stripeChargeId,
+        entries: [
+          { debit: "payment_received", credit: "order_balance", amount }
+        ]
+      };
     }
-  });
-
-  if (existingEvent) {
-    return existingEvent;
-  }
-
-  return prisma.$transaction(async (tx) => {
-    const order = await tx.order.findUnique({
-      where: {
-        id: input.orderId
-      }
-    });
-
-    if (!order) {
-      throw new Error("Order not found");
-    }
-
-    if (order.status !== "CREATED") {
-      throw new Error("Invalid transition: order is not ready for payment");
-    }
-
-    if (!new Decimal(order.amount.toString()).equals(amount)) {
-      throw new Error("Payment amount must match order amount");
-    }
-
-    const nextVersion = order.version + 1;
-    const updated = await tx.order.updateMany({
-      where: {
-        id: order.id,
-        version: order.version,
-        status: "CREATED"
-      },
-      data: {
-        status: "PAID",
-        version: nextVersion,
-        stripeChargeId: input.stripeChargeId
-      }
-    });
-
-    if (updated.count !== 1) {
-      throw new Error("VersionConflict");
-    }
-
-    const event = await tx.eventLog.create({
-      data: {
-        aggregateId: order.id,
-        eventType: "PaymentConfirmed",
-        payload: {
-          orderId: order.id,
-          amount: toMoney(amount),
-          stripeChargeId: input.stripeChargeId
-        },
-        version: nextVersion,
-        idempotencyKey: input.idempotencyKey
-      }
-    });
-
-    await tx.ledgerEntry.createMany({
-      data: [
-        {
-          orderId: order.id,
-          account: "payment_received",
-          debit: toMoney(amount),
-          credit: null
-        },
-        {
-          orderId: order.id,
-          account: "order_balance",
-          debit: null,
-          credit: toMoney(amount)
-        }
-      ]
-    });
-
-    return event;
   });
 }
 
 export async function recordPaymentFailure(input: PaymentFailureInput) {
-  const amount = new Decimal(input.amount);
+  const amount = parseAmount(input.amount);
 
-  const existingEvent = await prisma.eventLog.findUnique({
-    where: {
-      idempotencyKey: input.idempotencyKey
-    }
+  return applyTransition({
+    ...input,
+    eventType: "PaymentFailed",
+    from: ["CREATED"],
+    to: "FAILED",
+    invalidMessage: "payment failure requires a payable order",
+    build: () => ({
+      payload: { amount: toMoney(amount), reason: input.reason }
+    })
   });
+}
 
-  if (existingEvent) {
-    return existingEvent;
+/**
+ * Charges the customer and records the result.
+ *
+ * A retry with the same key never charges twice. A finished payment is returned
+ * without calling the processor, and an unfinished one sends the same key to
+ * the processor, which then returns the first charge.
+ */
+export async function payOrder({
+  orderId,
+  amount,
+  idempotencyKey
+}: PayOrderInput) {
+  const replay = await findReplay(idempotencyKey, orderId, "PaymentConfirmed");
+
+  if (replay) {
+    return replay;
   }
 
-  return prisma.$transaction(async (tx) => {
-    const order = await tx.order.findUnique({
-      where: {
-        id: input.orderId
-      }
-    });
+  const order = await prisma.order.findUnique({ where: { id: orderId } });
 
-    if (!order) {
-      throw new Error("Order not found");
-    }
+  if (!order) {
+    throw notFound("Order not found");
+  }
 
-    if (order.status !== "CREATED") {
-      throw new Error("Invalid transition: payment failure requires a payable order");
-    }
-
-    const nextVersion = order.version + 1;
-    const updated = await tx.order.updateMany({
-      where: {
-        id: order.id,
-        version: order.version,
-        status: "CREATED"
-      },
-      data: {
-        status: "FAILED",
-        version: nextVersion
-      }
-    });
-
-    if (updated.count !== 1) {
-      throw new Error("VersionConflict");
-    }
-
-    return tx.eventLog.create({
-      data: {
-        aggregateId: order.id,
-        eventType: "PaymentFailed",
-        payload: {
-          orderId: order.id,
-          amount: toMoney(amount),
-          reason: input.reason
-        },
-        version: nextVersion,
-        idempotencyKey: input.idempotencyKey
-      }
-    });
+  await recordPaymentProcessing({
+    orderId,
+    amount,
+    idempotencyKey: `${idempotencyKey}:processing`
   });
+
+  try {
+    const { chargeId } = await processPayment({
+      orderId,
+      amount,
+      customerId: order.customerId,
+      idempotencyKey
+    });
+
+    return await recordPayment({
+      orderId,
+      amount,
+      stripeChargeId: chargeId,
+      idempotencyKey
+    });
+  } catch (error) {
+    if (error instanceof StripeError) {
+      await recordPaymentFailure({
+        orderId,
+        amount,
+        reason: error.message,
+        idempotencyKey: `${idempotencyKey}:failed`
+      });
+    }
+
+    throw error;
+  }
 }

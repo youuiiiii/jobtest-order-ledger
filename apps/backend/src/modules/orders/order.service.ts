@@ -1,5 +1,6 @@
 export { recordOrder } from "./order-create.service";
 export {
+  payOrder,
   recordPayment,
   recordPaymentFailure,
   recordPaymentProcessing

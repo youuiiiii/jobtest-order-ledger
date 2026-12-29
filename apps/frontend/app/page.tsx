@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { CreateOrderForm } from "./components/create-order-form";
 import { EventTimeline } from "./components/event-timeline";
 import { LedgerTable } from "./components/ledger-table";
@@ -42,7 +42,7 @@ export default function Home() {
     paymentMethod: "card"
   });
 
-  async function loadOrder(targetOrderId = orderId, quiet = false) {
+  const loadOrder = useCallback(async (targetOrderId: string, quiet = false) => {
     if (!targetOrderId.trim()) return;
 
     if (!quiet) {
@@ -67,7 +67,7 @@ export default function Home() {
     } finally {
       if (!quiet) setLoading(false);
     }
-  }
+  }, []);
 
   async function sendMutation(
     label: string,
@@ -140,19 +140,30 @@ export default function Home() {
     });
   }
 
+  // Show the example order if it exists. On an empty database there is none yet.
   useEffect(() => {
-    loadOrder("ord_001");
+    loadOrderData("ord_001").then(
+      (data) => {
+        setOrder(data.order);
+        setLedger(data.ledger);
+        setVerify(data.verify);
+      },
+      () => undefined
+    );
   }, []);
 
+  // Refresh the order on screen, not the ID that is still being typed.
+  const loadedOrderId = order?.id;
+
   useEffect(() => {
-    if (!autoRefresh || !orderId.trim()) return;
+    if (!autoRefresh || !loadedOrderId) return;
 
     const timer = window.setInterval(() => {
-      loadOrder(orderId, true);
+      loadOrder(loadedOrderId, true);
     }, 5000);
 
     return () => window.clearInterval(timer);
-  }, [autoRefresh, orderId]);
+  }, [autoRefresh, loadedOrderId, loadOrder]);
 
   const summary = useMemo(() => {
     const amount = order?.amount ?? "0.0000";
@@ -185,7 +196,11 @@ export default function Home() {
     {
       label: "Ledger balance",
       value: verify?.balance ?? "0.0000",
-      detail: verify?.balanced ? "debits = credits" : "not balanced"
+      detail: !verify
+        ? "no order loaded"
+        : verify.balanced
+          ? `holding $${verify.heldAmount}`
+          : "does not add up"
     },
     {
       label: "Events",
@@ -193,9 +208,9 @@ export default function Home() {
       detail: autoRefresh ? "auto refresh on" : "manual refresh"
     },
     {
-      label: "Settlement",
+      label: "Seller payout",
       value: `$${summary.payout}`,
-      detail: "ready payout"
+      detail: order?.status === "SETTLED" ? "paid out" : "not paid out yet"
     }
   ];
 
@@ -206,12 +221,13 @@ export default function Home() {
       <div className="mx-auto flex w-full max-w-7xl flex-col gap-5 px-4 py-5 sm:px-6 lg:px-8">
         <header className="flex flex-col gap-4 border-b border-neutral-300 pb-5 lg:flex-row lg:items-end lg:justify-between">
           <div>
-            <p className="text-sm font-semibold uppercase tracking-wide text-emerald-700">
-              Entropi Financial Operations
-            </p>
-            <h1 className="mt-2 text-3xl font-semibold text-neutral-950">
+            <h1 className="text-3xl font-semibold text-neutral-950">
               Seller order ledger
             </h1>
+            <p className="mt-2 text-sm text-neutral-600">
+              Create an order, take it through payment, fees, shipping and
+              settlement, and see every event and ledger row it leaves behind.
+            </p>
           </div>
 
           <div className="flex flex-col gap-3">
