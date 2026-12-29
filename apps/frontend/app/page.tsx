@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { CreateOrderForm } from "./components/create-order-form";
 import { EventTimeline } from "./components/event-timeline";
 import { LedgerTable } from "./components/ledger-table";
@@ -42,7 +42,7 @@ export default function Home() {
     paymentMethod: "card"
   });
 
-  async function loadOrder(targetOrderId = orderId, quiet = false) {
+  const loadOrder = useCallback(async (targetOrderId: string, quiet = false) => {
     if (!targetOrderId.trim()) return;
 
     if (!quiet) {
@@ -67,7 +67,7 @@ export default function Home() {
     } finally {
       if (!quiet) setLoading(false);
     }
-  }
+  }, []);
 
   async function sendMutation(
     label: string,
@@ -140,19 +140,30 @@ export default function Home() {
     });
   }
 
+  // Show the example order if it exists. On an empty database there is none yet.
   useEffect(() => {
-    loadOrder("ord_001");
+    loadOrderData("ord_001").then(
+      (data) => {
+        setOrder(data.order);
+        setLedger(data.ledger);
+        setVerify(data.verify);
+      },
+      () => undefined
+    );
   }, []);
 
+  // Refresh the order on screen, not the ID that is still being typed.
+  const loadedOrderId = order?.id;
+
   useEffect(() => {
-    if (!autoRefresh || !orderId.trim()) return;
+    if (!autoRefresh || !loadedOrderId) return;
 
     const timer = window.setInterval(() => {
-      loadOrder(orderId, true);
+      loadOrder(loadedOrderId, true);
     }, 5000);
 
     return () => window.clearInterval(timer);
-  }, [autoRefresh, orderId]);
+  }, [autoRefresh, loadedOrderId, loadOrder]);
 
   const summary = useMemo(() => {
     const amount = order?.amount ?? "0.0000";
