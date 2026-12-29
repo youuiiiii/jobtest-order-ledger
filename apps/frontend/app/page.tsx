@@ -185,7 +185,11 @@ export default function Home() {
     {
       label: "Ledger balance",
       value: verify?.balance ?? "0.0000",
-      detail: verify?.balanced ? "debits = credits" : "not balanced"
+      detail: !verify
+        ? "no order loaded"
+        : verify.balanced
+          ? `holding $${verify.heldAmount}`
+          : "does not add up"
     },
     {
       label: "Events",
@@ -193,9 +197,9 @@ export default function Home() {
       detail: autoRefresh ? "auto refresh on" : "manual refresh"
     },
     {
-      label: "Settlement",
+      label: "Seller payout",
       value: `$${summary.payout}`,
-      detail: "ready payout"
+      detail: order?.status === "SETTLED" ? "paid out" : "not paid out yet"
     }
   ];
 
@@ -206,12 +210,13 @@ export default function Home() {
       <div className="mx-auto flex w-full max-w-7xl flex-col gap-5 px-4 py-5 sm:px-6 lg:px-8">
         <header className="flex flex-col gap-4 border-b border-neutral-300 pb-5 lg:flex-row lg:items-end lg:justify-between">
           <div>
-            <p className="text-sm font-semibold uppercase tracking-wide text-emerald-700">
-              Entropi Financial Operations
-            </p>
-            <h1 className="mt-2 text-3xl font-semibold text-neutral-950">
+            <h1 className="text-3xl font-semibold text-neutral-950">
               Seller order ledger
             </h1>
+            <p className="mt-2 text-sm text-neutral-600">
+              Create an order, take it through payment, fees, shipping and
+              settlement, and see every event and ledger row it leaves behind.
+            </p>
           </div>
 
           <div className="flex flex-col gap-3">

@@ -35,6 +35,7 @@ export type VerifyLedger = {
   orderId: string;
   balanced: boolean;
   balance: string;
+  heldAmount: string;
 };
 
 export type OrderSummary = {

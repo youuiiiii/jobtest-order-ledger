@@ -1,47 +1,35 @@
 {
-  "name": "backend",
+  "name": "order-ledger-api",
   "version": "1.0.0",
-  "description": "This project was bootstrapped with Fastify-CLI.",
-  "main": "app.ts",
-  "directories": {
-    "test": "test"
-  },
+  "description": "Order payments with an event log and a double-entry ledger",
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
     "prisma:generate": "prisma generate",
     "migrate": "prisma migrate dev",
-    "test": "jest --runInBand"
+    "migrate:deploy": "prisma migrate deploy",
+    "typecheck": "tsc --noEmit -p tests",
+    "test": "jest"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
   "dependencies": {
-    "@fastify/autoload": "^6.0.0",
     "@fastify/cors": "^11.2.0",
-    "@fastify/sensible": "^6.0.0",
     "@prisma/adapter-pg": "^7.8.0",
     "@prisma/client": "^7.8.0",
     "decimal.js": "^10.6.0",
     "dotenv": "^17.4.2",
     "fastify": "^5.0.0",
-    "fastify-cli": "^8.0.0",
-    "fastify-plugin": "^5.0.0",
     "pg": "^8.22.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",
     "@types/node": "^25.0.3",
-    "c8": "^11.0.0",
-    "concurrently": "^9.0.0",
-    "fastify-tsconfig": "^3.0.0",
     "jest": "^30.4.2",
     "prisma": "^7.8.0",
     "ts-jest": "^29.4.11",
-    "ts-node": "^10.4.0",
     "tsx": "^4.22.4",
     "typescript": "~5.9.2"
-  }
+  },
+  "private": true
 }

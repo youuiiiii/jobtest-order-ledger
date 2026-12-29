@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Entropi Seller Ledger",
-  description: "Financial order ledger dashboard for Entropi",
+  title: "Seller order ledger",
+  description: "Follow the money of one order, from payment to payout.",
 };
 
 export default function RootLayout({

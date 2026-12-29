@@ -91,10 +91,11 @@ model LedgerEntry {
 model Settlement {
   id             String    @id @default(cuid())
   settlementDate DateTime
+  batch          Int       @default(1)
   amount         Decimal   @db.Decimal(18, 4)
   idempotencyKey String    @unique
   createdAt      DateTime  @default(now())
 
-  @@unique([settlementDate])
+  @@unique([settlementDate, batch])
   @@index([createdAt])
 }

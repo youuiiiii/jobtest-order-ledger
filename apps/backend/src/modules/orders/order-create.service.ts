@@ -1,68 +1,64 @@
-import Decimal from "decimal.js";
 import { prisma } from "../../db/prisma";
+import { conflict } from "./errors";
+import { parseAmount, toMoney } from "./money";
+import { findReplay, isUniqueViolation, ledgerRows } from "./order-transition";
 import type { RecordOrderInput } from "./order.types";
 
 export async function recordOrder(input: RecordOrderInput) {
-  const amount = new Decimal(input.amount);
+  const { orderId, customerId, paymentMethod, idempotencyKey } = input;
+  const amount = parseAmount(input.amount);
+  const replay = await findReplay(idempotencyKey, orderId, "OrderCreated");
 
-  if (amount.lte(0)) {
-    throw new Error("Amount must be greater than zero");
+  if (replay) {
+    return replay;
   }
 
-  const existingEvent = await prisma.eventLog.findUnique({
-    where: {
-      idempotencyKey: input.idempotencyKey
-    }
-  });
-
-  if (existingEvent) {
-    return existingEvent;
-  }
-
-  return prisma.$transaction(async (tx) => {
-    const order = await tx.order.create({
-      data: {
-        id: input.orderId,
-        amount: input.amount,
-        customerId: input.customerId,
-        paymentMethod: input.paymentMethod,
-        status: "CREATED",
-        version: 1
-      }
-    });
-
-    const event = await tx.eventLog.create({
-      data: {
-        aggregateId: order.id,
-        eventType: "OrderCreated",
-        payload: {
-          orderId: order.id,
-          amount: input.amount,
-          customerId: input.customerId,
-          paymentMethod: input.paymentMethod
-        },
-        version: 1,
-        idempotencyKey: input.idempotencyKey
-      }
-    });
-
-    await tx.ledgerEntry.createMany({
-      data: [
-        {
-          orderId: order.id,
-          account: "order_balance",
-          debit: input.amount,
-          credit: null
-        },
-        {
-          orderId: order.id,
-          account: "order_pending",
-          debit: null,
-          credit: input.amount
+  try {
+    return await prisma.$transaction(async (tx) => {
+      await tx.order.create({
+        data: {
+          id: orderId,
+          amount: toMoney(amount),
+          customerId,
+          paymentMethod,
+          version: 1
         }
-      ]
-    });
+      });
 
-    return event;
-  });
+      const event = await tx.eventLog.create({
+        data: {
+          aggregateId: orderId,
+          eventType: "OrderCreated",
+          payload: {
+            orderId,
+            amount: toMoney(amount),
+            customerId,
+            paymentMethod
+          },
+          version: 1,
+          idempotencyKey
+        }
+      });
+
+      await tx.ledgerEntry.createMany({
+        data: ledgerRows(orderId, [
+          { debit: "order_balance", credit: "order_pending", amount }
+        ])
+      });
+
+      return event;
+    });
+  } catch (error) {
+    if (isUniqueViolation(error)) {
+      const winner = await findReplay(idempotencyKey, orderId, "OrderCreated");
+
+      if (winner) {
+        return winner;
+      }
+
+      throw conflict("An order with this ID already exists");
+    }
+
+    throw error;
+  }
 }

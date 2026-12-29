@@ -26,10 +26,7 @@ export type PaymentFailureInput = {
   idempotencyKey: string;
 };
 
-export type CalculateFeesInput = {
-  orderId: string;
-  idempotencyKey: string;
-};
+export type PayOrderInput = PaymentProcessingInput;
 
 export type OrderMutationInput = {
   orderId: string;
