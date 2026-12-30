@@ -8,25 +8,26 @@ stateDiagram-v2
     CREATED --> PAID: PaymentConfirmed
     CREATED --> FAILED: PaymentFailed
     PAID --> FEE_CALCULATED: FeeCalculated
-    PAID --> REFUNDED: PaymentRefunded
-    FEE_CALCULATED --> REFUNDED: PaymentRefunded
+    PAID --> REFUNDING: RefundRequested
+    FEE_CALCULATED --> REFUNDING: RefundRequested
+    REFUNDING --> REFUNDED: PaymentRefunded
     FEE_CALCULATED --> SHIPPED: OrderShipped
     SHIPPED --> DELIVERED: OrderDelivered
-    FEE_CALCULATED --> SETTLED: SettlementProcessed
-    SHIPPED --> SETTLED: SettlementProcessed
     DELIVERED --> SETTLED: SettlementProcessed
 ```
 
-`Order` holds the current state. `EventLog` holds everything that happened, and rows are only ever added. `LedgerEntry` holds the money.
+`Order` holds the current state. `EventLog` holds everything that happened, and `LedgerEntry` holds the money. Rows in those two tables can only be added.
 
 ## One path for every change
 
-Every state change goes through `applyTransition` in `order-transition.ts`. Inside one database transaction it:
+Every change to one order goes through `applyTransition` in `order-transition.ts`. Inside one database transaction it:
 
 1. checks that the order is in a state that allows the change,
 2. updates the order only if its `version` is still the one it read,
 3. adds the event,
 4. adds the ledger rows.
+
+Settlement changes many orders at once, so it does the same four steps in bulk.
 
 If two requests compete, one of them finds that the version has moved and gets `409 VersionConflict`. Nothing is half saved.
 
@@ -35,8 +36,9 @@ If two requests compete, one of them finds that the version has moved and gets `
 Every change needs an `idempotencyKey`, which is unique in the database.
 
 - The same key for the same change returns the first result.
-- The same key for a different order or change is refused with `409`.
-- A payment passes its key on to the payment processor. If the server stops after charging the card but before saving, the retry gets the same charge back instead of making a second one.
+- The same key for a different order, change or amount is refused with `409`.
+- The payment processor gets a key made from the order: `pay:<order>` or `refund:<order>`. Two devices, or a new click after a crash, get the first charge back instead of making a second one.
+- A declined payment ends the order. The customer places a new one.
 
 ## Money
 
@@ -54,6 +56,25 @@ Every change needs an `idempotencyKey`, which is unique in the database.
 
 `order_pending` is the counterpart of the order itself. It keeps its credit after settlement and equals the fee plus the payout.
 
+## Refunds
+
+A refund takes two steps, because the processor is another system.
+
+1. The order becomes `REFUNDING`. It can no longer be shipped.
+2. The processor sends the money. Then the order becomes `REFUNDED` and the ledger rows are added.
+
+If the server stops in between, the order stays `REFUNDING`. The next refund request finishes the job.
+
+## What the database refuses
+
+These rules hold even for someone who goes around the application:
+
+- an order, ledger or processor amount of zero or less,
+- a transaction that leaves the ledger of an order out of balance,
+- changing or deleting an event or a ledger row.
+
+Rows from before these rules are not checked. The owner of the database can still switch the rules off, which is why the reconciliation exists.
+
 ## Checking an order
 
 `GET /verify-ledger/:id` checks two things:
@@ -61,14 +82,22 @@ Every change needs an `idempotencyKey`, which is unique in the database.
 - **Debits equal credits.** Rows are written in pairs, so this only fails if a row is missing or was edited.
 - **No customer money is left over.** After settlement or a refund, `payment_received` must be exactly zero. This is the check that notices a wrong payout.
 
+## Checking everything
+
+`npm run reconcile`, `GET /reconcile` and the button on the page all make the same five comparisons over the whole database:
+
+| Compared | Finds, for example |
+|---|---|
+| Order and its events | A status or amount that was changed by hand |
+| Events and ledger | A missing ledger row, or a pair that follows from no event |
+| Fee, payout and order amount | A payout that is 0.0001 too high everywhere |
+| Events and payment processor | A double charge, or a refund that was never sent |
+| Settlement and its payouts | A settlement with the wrong total |
+
+A payment that is being made at that moment can show up as a charge without an event. It is gone in the next report. Refunds from before the processor had its own table also show up, because the old code never sent them.
+
 ## Settlement
 
-`POST /settle` pays sellers for orders created on one UTC day. An order can be paid after its day was already settled, so the same day can be settled again. New orders go into a new batch. If there is nothing new, the last batch is returned.
+`POST /settle` pays sellers for delivered orders created up to the end of one UTC day. Orders from earlier days are included, so a late order goes along with the next run. The same day can be settled again in a new batch. If there is nothing new, the last batch is returned.
 
-The pair (`settlementDate`, `batch`) is unique, so two settlement runs at the same moment cannot both pay.
-
-## Not included
-
-- The payment processor is a stand-in, and it forgets its charges when the server restarts.
-- There are no user accounts. Anyone who can reach the API can use it.
-- Refunds are for the full amount, and only before shipping.
+The first step marks the orders as settled and locks them. A second run at the same moment waits, and then finds nothing left to pay.
