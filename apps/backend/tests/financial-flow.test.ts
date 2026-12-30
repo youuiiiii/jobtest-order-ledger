@@ -7,6 +7,7 @@ import {
   recordPayment,
   verifyLedgerBalance
 } from "../src/modules/orders/order.service";
+import { deliveredOrder, emptyDatabase } from "./helpers";
 
 jest.setTimeout(30000);
 
@@ -37,6 +38,7 @@ describe("Financial event store and ledger flow", () => {
   const app = buildApp();
 
   beforeAll(async () => {
+    await emptyDatabase();
     await app.ready();
   });
 
@@ -374,33 +376,9 @@ describe("Financial event store and ledger flow", () => {
     const settlementDate = `${year}-${month}-${day}`;
     const idempotencyKey = `idem_settlement_${suffix}`;
 
-    await recordOrder({
-      orderId: settlementOrderId,
+    await deliveredOrder(settlementOrderId, {
       amount: "80.0000",
-      customerId: "cust_settlement",
-      paymentMethod: "card",
-      idempotencyKey: `idem_settlement_order_${suffix}`
-    });
-
-    await recordPayment({
-      orderId: settlementOrderId,
-      amount: "80.0000",
-      stripeChargeId: `ch_settlement_${suffix}`,
-      idempotencyKey: `idem_settlement_pay_${suffix}`
-    });
-
-    await calculateFees({
-      orderId: settlementOrderId,
-      idempotencyKey: `idem_settlement_fee_${suffix}`
-    });
-
-    await prisma.order.update({
-      where: {
-        id: settlementOrderId
-      },
-      data: {
-        createdAt: new Date(`${settlementDate}T12:00:00.000Z`)
-      }
+      createdAt: `${settlementDate}T12:00:00.000Z`
     });
 
     const first = await app.inject({
@@ -428,14 +406,14 @@ describe("Financial event store and ledger flow", () => {
     const events = await prisma.eventLog.findMany({
       where: {
         eventType: "SettlementProcessed",
-        idempotencyKey
+        aggregateId: settlementOrderId
       }
     });
 
     expect(events.length).toBe(1);
   });
 
-  test("settlement only processes eligible orders from the requested day", async () => {
+  test("settlement leaves orders from later days alone", async () => {
     const settlementDate = `${2600 + (suffix % 300)}-04-12`;
     const nextDate = `${2600 + (suffix % 300)}-04-13`;
 
@@ -443,34 +421,7 @@ describe("Financial event store and ledger flow", () => {
       [settlementWindowOrderId, `${settlementDate}T08:00:00.000Z`],
       [settlementOutsideWindowOrderId, `${nextDate}T08:00:00.000Z`]
     ] as const) {
-      await recordOrder({
-        orderId: targetOrderId,
-        amount: "60.0000",
-        customerId: `cust_${targetOrderId}`,
-        paymentMethod: "card",
-        idempotencyKey: `idem_${targetOrderId}_order`
-      });
-
-      await recordPayment({
-        orderId: targetOrderId,
-        amount: "60.0000",
-        stripeChargeId: `ch_${targetOrderId}`,
-        idempotencyKey: `idem_${targetOrderId}_pay`
-      });
-
-      await calculateFees({
-        orderId: targetOrderId,
-        idempotencyKey: `idem_${targetOrderId}_fee`
-      });
-
-      await prisma.order.update({
-        where: {
-          id: targetOrderId
-        },
-        data: {
-          createdAt: new Date(createdAt)
-        }
-      });
+      await deliveredOrder(targetOrderId, { amount: "60.0000", createdAt });
     }
 
     const settlement = await dailySettlement({
@@ -492,7 +443,7 @@ describe("Financial event store and ledger flow", () => {
     });
 
     expect(settledOrder?.status).toBe("SETTLED");
-    expect(outsideOrder?.status).toBe("FEE_CALCULATED");
+    expect(outsideOrder?.status).toBe("DELIVERED");
 
     const outsideSettlementEvent = await prisma.eventLog.findFirst({
       where: {
@@ -507,33 +458,9 @@ describe("Financial event store and ledger flow", () => {
   test("concurrent settlements for the same day create one settlement record", async () => {
     const settlementDate = `${2700 + (suffix % 200)}-05-16`;
 
-    await recordOrder({
-      orderId: settlementRaceOrderId,
+    await deliveredOrder(settlementRaceOrderId, {
       amount: "40.0000",
-      customerId: "cust_settlement_race",
-      paymentMethod: "card",
-      idempotencyKey: `idem_settlement_race_order_${suffix}`
-    });
-
-    await recordPayment({
-      orderId: settlementRaceOrderId,
-      amount: "40.0000",
-      stripeChargeId: `ch_settlement_race_${suffix}`,
-      idempotencyKey: `idem_settlement_race_pay_${suffix}`
-    });
-
-    await calculateFees({
-      orderId: settlementRaceOrderId,
-      idempotencyKey: `idem_settlement_race_fee_${suffix}`
-    });
-
-    await prisma.order.update({
-      where: {
-        id: settlementRaceOrderId
-      },
-      data: {
-        createdAt: new Date(`${settlementDate}T10:00:00.000Z`)
-      }
+      createdAt: `${settlementDate}T10:00:00.000Z`
     });
 
     const results = await Promise.allSettled([

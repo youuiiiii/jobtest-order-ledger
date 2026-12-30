@@ -8,5 +8,5 @@ export {
 export { calculateFees } from "./fee.service";
 export { refundPayment } from "./refund.service";
 export { deliverOrder, shipOrder } from "./fulfillment.service";
-export { dailySettlement } from "./settlement.service";
+export { dailySettlement, waitingForSettlement } from "./settlement.service";
 export { verifyLedgerBalance } from "./ledger.service";

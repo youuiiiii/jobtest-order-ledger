@@ -1,4 +1,6 @@
+import Decimal from "decimal.js";
 import {
+  EventLog,
   EventType,
   LedgerAccount,
   Order,
@@ -6,9 +8,8 @@ import {
   Prisma
 } from "@prisma/client";
 import { prisma } from "../../db/prisma";
-import { conflict, notFound } from "./errors";
+import { conflict, DomainError, notFound } from "./errors";
 import { toMoney } from "./money";
-import type Decimal from "decimal.js";
 
 type Entry = {
   debit: LedgerAccount;
@@ -19,6 +20,8 @@ type Entry = {
 type Transition = {
   orderId: string;
   idempotencyKey: string;
+  /** What the client sent. A retry must send the same. */
+  request?: Record<string, string>;
   eventType: EventType;
   from: OrderStatus[];
   /** Leave out to keep the current status. */
@@ -42,6 +45,16 @@ export function ledgerRows(
   ]);
 }
 
+function isSameRequest(event: EventLog, request: Record<string, string>) {
+  const saved = event.payload as Record<string, string>;
+
+  return Object.entries(request).every(([field, value]) =>
+    field === "amount"
+      ? new Decimal(saved.amount).equals(value) // "100" is "100.0000"
+      : saved[field] === value
+  );
+}
+
 /**
  * Returns the event an earlier request with this key created, or null.
  * A key that was used for something else is an error, not a replay.
@@ -49,13 +62,16 @@ export function ledgerRows(
 export async function findReplay(
   idempotencyKey: string,
   orderId: string,
-  eventType: EventType
+  eventType: EventType,
+  request: Record<string, string> = {}
 ) {
   const event = await prisma.eventLog.findUnique({ where: { idempotencyKey } });
 
   if (
     event &&
-    (event.aggregateId !== orderId || event.eventType !== eventType)
+    (event.aggregateId !== orderId ||
+      event.eventType !== eventType ||
+      !isSameRequest(event, request))
   ) {
     throw conflict("This idempotency key was already used for another request");
   }
@@ -76,8 +92,8 @@ export function isUniqueViolation(error: unknown) {
  * only one of two competing requests wins.
  */
 export async function applyTransition(transition: Transition) {
-  const { orderId, idempotencyKey, eventType } = transition;
-  const replay = await findReplay(idempotencyKey, orderId, eventType);
+  const { orderId, idempotencyKey, eventType, request } = transition;
+  const replay = await findReplay(idempotencyKey, orderId, eventType, request);
 
   if (replay) {
     return replay;
@@ -126,9 +142,17 @@ export async function applyTransition(transition: Transition) {
     });
   } catch (error) {
     // Two requests with the same key at the same moment: the loser returns
-    // what the winner saved.
-    if (isUniqueViolation(error)) {
-      const winner = await findReplay(idempotencyKey, orderId, eventType);
+    // what the winner saved. Most losers fail the status or version check
+    // before they reach the unique key.
+    const lostRace = error instanceof DomainError && error.statusCode === 409;
+
+    if (lostRace || isUniqueViolation(error)) {
+      const winner = await findReplay(
+        idempotencyKey,
+        orderId,
+        eventType,
+        request
+      );
 
       if (winner) {
         return winner;

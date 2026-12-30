@@ -29,12 +29,14 @@ async function findByKey(idempotencyKey: string, day: Date) {
   return settlement;
 }
 
+const endOf = (day: Date) => new Date(day.getTime() + DAY_MS);
+
 /**
- * Pays sellers for the orders created on one UTC day.
+ * Pays sellers for every delivered order created up to the end of one UTC day.
  *
- * An order can be paid for after its day was already settled. Running the same
- * day again picks those up in a new batch, so no payout is left behind. When
- * there is nothing new, the last batch is returned.
+ * Orders from earlier days are included, so an order that was paid or
+ * delivered late is never left behind. The rows are written in bulk, because
+ * a busy day must fit in one transaction.
  */
 export async function dailySettlement(input: DailySettlementInput) {
   const { idempotencyKey } = input;
@@ -45,100 +47,98 @@ export async function dailySettlement(input: DailySettlementInput) {
     return replay;
   }
 
-  const findLastBatch = () =>
-    prisma.settlement.findFirst({
-      where: { settlementDate },
-      orderBy: { batch: "desc" }
-    });
-
   try {
-    return await prisma.$transaction(async (tx) => {
-      const last = await tx.settlement.findFirst({
-        where: { settlementDate },
-        orderBy: { batch: "desc" }
-      });
-      const orders = await tx.order.findMany({
-        where: {
-          status: { in: ["FEE_CALCULATED", "SHIPPED", "DELIVERED"] },
-          createdAt: {
-            gte: settlementDate,
-            lt: new Date(settlementDate.getTime() + DAY_MS)
-          }
-        },
-        orderBy: { createdAt: "asc" }
-      });
-
-      if (last && orders.length === 0) {
-        return last;
-      }
-
-      const payouts = orders.map((order) => ({
-        order,
-        payout: splitAmount(order.amount).payout
-      }));
-      const total = payouts.reduce(
-        (sum, { payout }) => sum.plus(payout),
-        new Decimal(0)
-      );
-      // The unique (settlementDate, batch) lets only one of two runs through.
-      const settlement = await tx.settlement.create({
-        data: {
-          settlementDate,
-          batch: (last?.batch ?? 0) + 1,
-          amount: toMoney(total),
-          idempotencyKey
-        }
-      });
-
-      for (const [index, { order, payout }] of payouts.entries()) {
-        const version = order.version + 1;
-        const updated = await tx.order.updateMany({
-          where: { id: order.id, version: order.version, status: order.status },
-          data: { status: "SETTLED", version }
+    return await prisma.$transaction(
+      async (tx) => {
+        // This update locks the orders. A second run waits here, then finds
+        // nothing left to pay.
+        const orders = await tx.order.updateManyAndReturn({
+          where: {
+            status: "DELIVERED",
+            createdAt: { lt: endOf(settlementDate) }
+          },
+          data: { status: "SETTLED", version: { increment: 1 } }
+        });
+        const last = await tx.settlement.findFirst({
+          where: { settlementDate },
+          orderBy: { batch: "desc" }
         });
 
-        if (updated.count !== 1) {
-          throw conflict("VersionConflict");
+        if (last && orders.length === 0) {
+          return last;
         }
 
-        await tx.eventLog.create({
+        const payouts = orders.map((order) => ({
+          order,
+          payout: splitAmount(order.amount).payout
+        }));
+        const total = payouts.reduce(
+          (sum, { payout }) => sum.plus(payout),
+          new Decimal(0)
+        );
+        const settlement = await tx.settlement.create({
           data: {
+            settlementDate,
+            batch: (last?.batch ?? 0) + 1,
+            amount: toMoney(total),
+            idempotencyKey
+          }
+        });
+
+        await tx.eventLog.createMany({
+          data: payouts.map(({ order, payout }) => ({
             aggregateId: order.id,
-            eventType: "SettlementProcessed",
+            eventType: "SettlementProcessed" as const,
             payload: {
               orderId: order.id,
               settlementId: settlement.id,
               payout: toMoney(payout)
             },
-            version,
-            idempotencyKey:
-              index === 0 ? idempotencyKey : `${idempotencyKey}:${order.id}`
-          }
+            version: order.version,
+            idempotencyKey: `settle:${settlement.id}:${order.id}`
+          }))
         });
         await tx.ledgerEntry.createMany({
-          data: ledgerRows(order.id, [
-            {
-              debit: "seller_payout",
-              credit: "payment_received",
-              amount: payout
-            }
-          ])
+          data: payouts.flatMap(({ order, payout }) =>
+            ledgerRows(order.id, [
+              {
+                debit: "seller_payout",
+                credit: "payment_received",
+                amount: payout
+              }
+            ])
+          )
         });
-      }
 
-      return settlement;
-    });
+        return settlement;
+      },
+      { timeout: 60_000 }
+    );
   } catch (error) {
     if (isUniqueViolation(error)) {
-      const winner =
-        (await findByKey(idempotencyKey, settlementDate)) ??
-        (await findLastBatch());
+      const winner = await findByKey(idempotencyKey, settlementDate);
 
       if (winner) {
         return winner;
       }
+
+      throw conflict("Another settlement ran at the same time, try again");
     }
 
     throw error;
   }
+}
+
+/** Paid orders up to that day that cannot be settled yet, by status. */
+export async function waitingForSettlement(settlementDate: string) {
+  const groups = await prisma.order.groupBy({
+    by: ["status"],
+    where: {
+      status: { in: ["PAID", "FEE_CALCULATED", "SHIPPED"] },
+      createdAt: { lt: endOf(parseDay(settlementDate)) }
+    },
+    _count: true
+  });
+
+  return Object.fromEntries(groups.map((group) => [group.status, group._count]));
 }

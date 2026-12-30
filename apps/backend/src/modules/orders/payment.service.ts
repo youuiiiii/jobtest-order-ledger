@@ -23,6 +23,7 @@ export async function recordPaymentProcessing(input: PaymentProcessingInput) {
 
   return applyTransition({
     ...input,
+    request: { amount: input.amount },
     eventType: "PaymentProcessing",
     from: ["CREATED"],
     invalidMessage: "order is not ready for payment",
@@ -39,6 +40,7 @@ export async function recordPayment(input: RecordPaymentInput) {
 
   return applyTransition({
     ...input,
+    request: { amount: input.amount },
     eventType: "PaymentConfirmed",
     from: ["CREATED"],
     to: "PAID",
@@ -74,16 +76,20 @@ export async function recordPaymentFailure(input: PaymentFailureInput) {
 /**
  * Charges the customer and records the result.
  *
- * A retry with the same key never charges twice. A finished payment is returned
- * without calling the processor, and an unfinished one sends the same key to
- * the processor, which then returns the first charge.
+ * An order is charged once at most. The processor gets a key made from the
+ * order, not from the request, so a second device or a new click after a crash
+ * gets the first charge back.
  */
 export async function payOrder({
   orderId,
   amount,
   idempotencyKey
 }: PayOrderInput) {
-  const replay = await findReplay(idempotencyKey, orderId, "PaymentConfirmed");
+  parseAmount(amount);
+
+  const replay = await findReplay(idempotencyKey, orderId, "PaymentConfirmed", {
+    amount
+  });
 
   if (replay) {
     return replay;
@@ -106,7 +112,7 @@ export async function payOrder({
       orderId,
       amount,
       customerId: order.customerId,
-      idempotencyKey
+      idempotencyKey: `pay:${orderId}`
     });
 
     return await recordPayment({

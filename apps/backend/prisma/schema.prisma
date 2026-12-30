@@ -15,6 +15,7 @@ enum OrderStatus {
   REFUNDED
   SETTLED
   FAILED
+  REFUNDING
 }
 
 enum EventType {
@@ -27,6 +28,12 @@ enum EventType {
   OrderDelivered
   PaymentRefunded
   SettlementProcessed
+  RefundRequested
+}
+
+enum ProcessorKind {
+  charge
+  refund
 }
 
 enum LedgerAccount {
@@ -98,4 +105,15 @@ model Settlement {
 
   @@unique([settlementDate, batch])
   @@index([createdAt])
+}
+
+model ProcessorRecord {
+  id             String        @id
+  kind           ProcessorKind
+  orderId        String
+  amount         Decimal       @db.Decimal(18, 4)
+  idempotencyKey String        @unique
+  createdAt      DateTime      @default(now())
+
+  @@index([orderId])
 }
