@@ -9,6 +9,7 @@
     "prisma:generate": "prisma generate",
     "migrate": "prisma migrate dev",
     "migrate:deploy": "prisma migrate deploy",
+    "reconcile": "tsx src/reconcile.ts",
     "typecheck": "tsc --noEmit -p tests",
     "test": "jest --runInBand"
   },

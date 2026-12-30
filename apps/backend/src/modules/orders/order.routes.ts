@@ -8,6 +8,7 @@ import {
   deliverOrder,
   payOrder,
   recordOrder,
+  reconcile,
   refundPayment,
   shipOrder,
   verifyLedgerBalance,
@@ -100,4 +101,6 @@ export async function orderRoutes(app: FastifyInstance) {
   app.get("/verify-ledger/:id", async (request) => {
     return verifyLedgerBalance(orderParams.parse(request.params).id);
   });
+
+  app.get("/reconcile", async () => reconcile());
 }
