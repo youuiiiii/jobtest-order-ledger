@@ -7,7 +7,13 @@ import type { RecordOrderInput } from "./order.types";
 export async function recordOrder(input: RecordOrderInput) {
   const { orderId, customerId, paymentMethod, idempotencyKey } = input;
   const amount = parseAmount(input.amount);
-  const replay = await findReplay(idempotencyKey, orderId, "OrderCreated");
+  const findEarlier = () =>
+    findReplay(idempotencyKey, orderId, "OrderCreated", {
+      amount: input.amount,
+      customerId,
+      paymentMethod
+    });
+  const replay = await findEarlier();
 
   if (replay) {
     return replay;
@@ -50,7 +56,7 @@ export async function recordOrder(input: RecordOrderInput) {
     });
   } catch (error) {
     if (isUniqueViolation(error)) {
-      const winner = await findReplay(idempotencyKey, orderId, "OrderCreated");
+      const winner = await findEarlier();
 
       if (winner) {
         return winner;

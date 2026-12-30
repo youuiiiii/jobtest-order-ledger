@@ -1,11 +1,9 @@
-type ChargeInput = {
-  orderId: string;
-  amount: string;
-  customerId: string;
-  idempotencyKey: string;
-};
+import { randomUUID } from "node:crypto";
+import { Prisma } from "@prisma/client";
+import { prisma } from "../../db/prisma";
 
-type Charge = { chargeId: string; status: "succeeded" };
+// Stands in for Stripe. `ProcessorRecord` plays the part of Stripe's own
+// database: it is written outside our transactions, and only from this file.
 
 export class StripeError extends Error {
   constructor(message: string) {
@@ -14,32 +12,60 @@ export class StripeError extends Error {
   }
 }
 
-/** Charges made so far, by idempotency key. Real Stripe keeps these 24 hours. */
-const charges = new Map<string, Charge>();
+/** The same key always gives the same record, also for two calls at once. */
+async function saveOnce(data: Omit<Prisma.ProcessorRecordCreateInput, "id">) {
+  const prefix = data.kind === "charge" ? "ch" : "re";
 
-export function countCharges(orderId: string) {
-  return [...charges.values()].filter(({ chargeId }) =>
-    chargeId.startsWith(`ch_${orderId}_`)
-  ).length;
+  await prisma.processorRecord.createMany({
+    data: [{ ...data, id: `${prefix}_${randomUUID()}` }],
+    skipDuplicates: true
+  });
+
+  return prisma.processorRecord.findUniqueOrThrow({
+    where: { idempotencyKey: data.idempotencyKey }
+  });
 }
 
-/** Stands in for Stripe. Customers with "declined" in their ID are refused. */
-export async function processPayment(input: ChargeInput): Promise<Charge> {
+/** Customers with "declined" in their ID are refused. */
+export async function processPayment(input: {
+  orderId: string;
+  amount: string;
+  customerId: string;
+  idempotencyKey: string;
+}) {
   if (input.customerId.toLowerCase().includes("declined")) {
     throw new StripeError("CardDeclined");
   }
 
-  const earlier = charges.get(input.idempotencyKey);
+  const { orderId, amount, idempotencyKey } = input;
+  const charge = await saveOnce({
+    kind: "charge",
+    orderId,
+    amount,
+    idempotencyKey
+  });
 
-  if (earlier) {
-    return earlier;
+  return { chargeId: charge.id };
+}
+
+export async function processRefund(input: {
+  chargeId: string;
+  idempotencyKey: string;
+}) {
+  const charge = await prisma.processorRecord.findFirst({
+    where: { id: input.chargeId, kind: "charge" }
+  });
+
+  if (!charge) {
+    throw new StripeError("UnknownCharge");
   }
 
-  const charge: Charge = {
-    chargeId: `ch_${input.orderId}_${charges.size + 1}`,
-    status: "succeeded"
-  };
-  charges.set(input.idempotencyKey, charge);
+  const refund = await saveOnce({
+    kind: "refund",
+    orderId: charge.orderId,
+    amount: charge.amount,
+    idempotencyKey: input.idempotencyKey
+  });
 
-  return charge;
+  return { refundId: refund.id };
 }

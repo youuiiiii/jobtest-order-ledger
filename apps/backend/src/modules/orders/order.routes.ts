@@ -8,9 +8,11 @@ import {
   deliverOrder,
   payOrder,
   recordOrder,
+  reconcile,
   refundPayment,
   shipOrder,
-  verifyLedgerBalance
+  verifyLedgerBalance,
+  waitingForSettlement
 } from "./order.service";
 
 const text = z.string().trim().min(1).max(200);
@@ -89,14 +91,16 @@ export async function orderRoutes(app: FastifyInstance) {
   });
 
   app.post("/settle", async (request) => {
-    const settlement = await dailySettlement(
-      settlementBody.parse(request.body)
-    );
+    const body = settlementBody.parse(request.body);
+    const settlement = await dailySettlement(body);
+    const waiting = await waitingForSettlement(body.settlementDate);
 
-    return { message: "Settlement processed", settlement };
+    return { message: "Settlement processed", settlement, waiting };
   });
 
   app.get("/verify-ledger/:id", async (request) => {
     return verifyLedgerBalance(orderParams.parse(request.params).id);
   });
+
+  app.get("/reconcile", async () => reconcile());
 }

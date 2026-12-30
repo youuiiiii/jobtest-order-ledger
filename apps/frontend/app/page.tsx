@@ -7,22 +7,26 @@ import { LedgerTable } from "./components/ledger-table";
 import { OrderActions } from "./components/order-actions";
 import { OrderSummaryCard } from "./components/order-summary-card";
 import { PaymentProcessorCard } from "./components/payment-processor-card";
+import { ReconcilePanel } from "./components/reconcile-panel";
 import { SettlementPanel } from "./components/settlement-panel";
 import { StatusMetrics } from "./components/status-metrics";
 import {
   API_BASE_URL,
   createOrderPayload,
+  getJson,
   loadOrderData,
   nextIdempotencyKey,
   postJson
 } from "./lib/api";
 import { today } from "./lib/date";
-import { formatDecimal, formatUnits, toUnits } from "./lib/money";
-import type { CreateOrderDraft, LedgerEntry, Order, VerifyLedger } from "./types";
-
-function findEvent(order: Order | null, eventType: string) {
-  return order?.events.find((event) => event.eventType === eventType);
-}
+import { summarize } from "./lib/summary";
+import type {
+  CreateOrderDraft,
+  LedgerEntry,
+  Order,
+  Reconciliation,
+  VerifyLedger
+} from "./types";
 
 export default function Home() {
   const [orderId, setOrderId] = useState("ord_001");
@@ -32,9 +36,11 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [actionLoading, setActionLoading] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
+  const [refreshError, setRefreshError] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [settlementDate, setSettlementDate] = useState(today);
+  const [report, setReport] = useState<Reconciliation | null>(null);
   const [draft, setDraft] = useState<CreateOrderDraft>({
     orderId: "ord_001",
     amount: "100.0000",
@@ -42,14 +48,16 @@ export default function Home() {
     paymentMethod: "card"
   });
 
+  // A quiet refresh runs in the background. It must not wipe the message of the
+  // last action, so it has its own error.
   const loadOrder = useCallback(async (targetOrderId: string, quiet = false) => {
     if (!targetOrderId.trim()) return;
 
     if (!quiet) {
       setLoading(true);
       setSuccessMessage("");
+      setErrorMessage("");
     }
-    setErrorMessage("");
 
     try {
       const data = await loadOrderData(targetOrderId);
@@ -57,12 +65,16 @@ export default function Home() {
       setOrder(data.order);
       setLedger(data.ledger);
       setVerify(data.verify);
+      setRefreshError("");
     } catch (error) {
-      if (!quiet) {
-        setOrder(null);
-        setLedger([]);
-        setVerify(null);
+      if (quiet) {
+        setRefreshError("Could not refresh. The order below may be out of date.");
+        return;
       }
+
+      setOrder(null);
+      setLedger([]);
+      setVerify(null);
       setErrorMessage(error instanceof Error ? error.message : "Unknown error");
     } finally {
       if (!quiet) setLoading(false);
@@ -73,15 +85,16 @@ export default function Home() {
     label: string,
     url: string,
     payload: Record<string, string>,
-    nextOrderId = orderId
+    nextOrderId = orderId,
+    describe: (body: Record<string, unknown>) => string = () => ""
   ) {
     setActionLoading(label);
     setErrorMessage("");
     setSuccessMessage("");
 
     try {
-      await postJson(url, payload);
-      setSuccessMessage(`${label} completed`);
+      const body = await postJson<Record<string, unknown>>(url, payload);
+      setSuccessMessage(`${label} completed. ${describe(body)}`.trim());
       setOrderId(nextOrderId);
       await loadOrder(nextOrderId, true);
     } catch (error) {
@@ -100,7 +113,7 @@ export default function Home() {
     if (!order) return;
 
     const idempotencyKey = nextIdempotencyKey(action, order.id);
-    const base = `${API_BASE_URL}/orders/${order.id}`;
+    const base = `${API_BASE_URL}/orders/${encodeURIComponent(order.id)}`;
     const actions: Record<string, { label: string; url: string; payload: Record<string, string> }> = {
       pay: {
         label: "Pay",
@@ -134,10 +147,38 @@ export default function Home() {
   }
 
   async function settleOrders() {
-    await sendMutation("Settle day", `${API_BASE_URL}/settle`, {
-      settlementDate,
-      idempotencyKey: nextIdempotencyKey("settle", settlementDate)
-    });
+    await sendMutation(
+      "Settle day",
+      `${API_BASE_URL}/settle`,
+      {
+        settlementDate,
+        idempotencyKey: nextIdempotencyKey("settle", settlementDate)
+      },
+      orderId,
+      ({ waiting }) => {
+        const count = Object.values(waiting as Record<string, number>).reduce(
+          (sum, value) => sum + value,
+          0
+        );
+
+        return count ? `Paid orders not delivered yet: ${count}.` : "";
+      }
+    );
+  }
+
+  async function checkAllOrders() {
+    setActionLoading("Reconcile");
+    setErrorMessage("");
+    setSuccessMessage("");
+
+    try {
+      setReport(await getJson<Reconciliation>(`${API_BASE_URL}/reconcile`));
+    } catch {
+      setReport(null);
+      setErrorMessage("The orders could not be checked. Try again.");
+    } finally {
+      setActionLoading("");
+    }
   }
 
   // Show the example order if it exists. On an empty database there is none yet.
@@ -165,27 +206,7 @@ export default function Home() {
     return () => window.clearInterval(timer);
   }, [autoRefresh, loadedOrderId, loadOrder]);
 
-  const summary = useMemo(() => {
-    const amount = order?.amount ?? "0.0000";
-    const fee = ledger.find((entry) => entry.account === "fees_owed" && entry.debit)
-      ?.debit ?? "0.0000";
-    const payout =
-      ledger.find((entry) => entry.account === "seller_payout" && entry.debit)
-        ?.debit ?? formatUnits(toUnits(amount) - toUnits(fee));
-    const paymentConfirmed = Boolean(findEvent(order, "PaymentConfirmed"));
-    const paymentFailed = Boolean(findEvent(order, "PaymentFailed"));
-
-    return {
-      amount: formatDecimal(amount),
-      fee: formatDecimal(fee),
-      payout: formatDecimal(payout),
-      paymentStatus: paymentFailed
-        ? "Failed"
-        : paymentConfirmed
-          ? "Confirmed"
-          : "Pending"
-    };
-  }, [order, ledger]);
+  const summary = useMemo(() => summarize(order, ledger), [order, ledger]);
 
   const metrics = [
     {
@@ -210,7 +231,7 @@ export default function Home() {
     {
       label: "Seller payout",
       value: `$${summary.payout}`,
-      detail: order?.status === "SETTLED" ? "paid out" : "not paid out yet"
+      detail: summary.payoutDetail
     }
   ];
 
@@ -232,12 +253,14 @@ export default function Home() {
 
           <div className="flex flex-col gap-3">
             <div className="flex flex-col gap-2 sm:flex-row">
-              <input
-                value={orderId}
-                onChange={(event) => setOrderId(event.target.value)}
-                className="border border-neutral-300 bg-white px-3 py-2 text-sm"
-                placeholder="Order ID"
-              />
+              <label className="flex items-center gap-2 text-sm">
+                Order ID
+                <input
+                  value={orderId}
+                  onChange={(event) => setOrderId(event.target.value)}
+                  className="min-w-0 flex-1 border border-neutral-300 bg-white px-3 py-2"
+                />
+              </label>
               <button
                 onClick={() => loadOrder(orderId)}
                 className="border border-neutral-950 bg-neutral-950 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
@@ -259,20 +282,27 @@ export default function Home() {
           </div>
         </header>
 
-        {errorMessage ? (
-          <section className="border border-red-300 bg-red-50 p-4 text-sm text-red-700">
-            {errorMessage}
-          </section>
-        ) : null}
+        {[errorMessage, refreshError].filter(Boolean).map((message) => (
+          <p
+            key={message}
+            role="alert"
+            className="border border-red-300 bg-red-50 p-4 text-sm text-red-700"
+          >
+            {message}
+          </p>
+        ))}
 
         {successMessage ? (
-          <section className="border border-emerald-300 bg-emerald-50 p-4 text-sm text-emerald-800">
+          <p
+            role="status"
+            className="border border-emerald-300 bg-emerald-50 p-4 text-sm text-emerald-800"
+          >
             {successMessage}
-          </section>
+          </p>
         ) : null}
 
         <section className="grid gap-5 xl:grid-cols-[380px_1fr]">
-          <aside className="flex flex-col gap-5">
+          <aside className="flex min-w-0 flex-col gap-5">
             <CreateOrderForm
               draft={draft}
               loading={actionLoading === "Create order"}
@@ -294,9 +324,14 @@ export default function Home() {
             <PaymentProcessorCard order={order} />
           </aside>
 
-          <div className="flex flex-col gap-5">
+          <div className="flex min-w-0 flex-col gap-5">
             <EventTimeline order={order} />
             <LedgerTable ledger={ledger} verify={verify} />
+            <ReconcilePanel
+              report={report}
+              loading={actionLoading === "Reconcile"}
+              onCheck={checkAllOrders}
+            />
           </div>
         </section>
       </div>

@@ -38,10 +38,22 @@ export type VerifyLedger = {
   heldAmount: string;
 };
 
+export type Reconciliation = {
+  orders: number;
+  checks: string[];
+  differences: {
+    check: string;
+    id: string;
+    expected: string;
+    found: string;
+  }[];
+};
+
 export type OrderSummary = {
   amount: string;
   fee: string;
   payout: string;
+  payoutDetail: string;
   paymentStatus: string;
 };
 
