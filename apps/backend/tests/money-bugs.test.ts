@@ -243,6 +243,33 @@ describe("paying", () => {
     expect(await chargesOf("crash")).toBe(1);
   });
 
+  test("a declined order gives back its opening entry", async () => {
+    await newOrder("declined", { customerId: "cust_declined" });
+
+    // The second request is a retry. It must not reverse the entry again.
+    for (const key of ["key", "key"]) {
+      expect((await pay("declined", key)).statusCode).toBe(402);
+    }
+
+    const ledger = await prisma.ledgerEntry.groupBy({
+      by: ["account"],
+      where: { orderId: "declined" },
+      _sum: { debit: true, credit: true },
+      orderBy: { account: "asc" }
+    });
+
+    expect(
+      ledger.map(({ account, _sum }) => [
+        account,
+        _sum.debit?.toString(),
+        _sum.credit?.toString()
+      ])
+    ).toEqual([
+      ["order_balance", "100", "100"],
+      ["order_pending", "100", "100"]
+    ]);
+  });
+
   test("a key from another order is refused", async () => {
     await newOrder("key_owner");
     await newOrder("key_thief");

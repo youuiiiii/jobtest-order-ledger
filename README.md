@@ -32,6 +32,7 @@ It started as a take-home test in June 2026. I later came back to it, found seve
 | A reused settle key | It answered "processed" and paid nobody | Settlements no longer share keys with orders |
 | The same key with another amount | The change was ignored without a word | It is refused |
 | Refunds were only written down | The processor was never asked to send money | A refund has two steps and can be finished after a crash |
+| A declined order stayed open | Its amount still counted as money to come | The opening entry is given back |
 | Fee and payout rounded separately | Small orders ended up 0.0001 off | Only the fee is rounded, the payout is the rest |
 
 Each one has a test in [`money-bugs.test.ts`](apps/backend/tests/money-bugs.test.ts).

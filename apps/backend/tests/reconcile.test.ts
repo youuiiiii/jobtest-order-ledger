@@ -51,6 +51,30 @@ test("healthy orders in every state give no differences", async () => {
   await app.close();
 });
 
+test("an order declined before the opening entry was given back", async () => {
+  // What the older version saved: the event, without the reversal.
+  await plant(`
+    INSERT INTO "EventLog" ("id", "aggregateId", "eventType", "payload", "version", "idempotencyKey")
+    VALUES ('old', 'declined', 'PaymentFailed', '{"amount": "100.0000"}', 2, 'old')`);
+  await plant(`
+    UPDATE "Order" SET "status" = 'FAILED', "version" = 2 WHERE "id" = 'declined'`);
+
+  expect(await report()).toEqual([
+    {
+      check: "events and ledger",
+      id: "declined",
+      expected: "order_balance: debit 100.0000, credit 100.0000",
+      found: "order_balance: debit 100.0000, credit 0.0000"
+    },
+    {
+      check: "events and ledger",
+      id: "declined",
+      expected: "order_pending: debit 100.0000, credit 100.0000",
+      found: "order_pending: debit 0.0000, credit 100.0000"
+    }
+  ]);
+});
+
 test("an order whose status does not follow from its events", async () => {
   await plant(`UPDATE "Order" SET "status" = 'SHIPPED' WHERE "id" = 'paid'`);
 

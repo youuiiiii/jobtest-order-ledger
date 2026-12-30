@@ -49,12 +49,13 @@ Every change needs an `idempotencyKey`, which is unique in the database.
 |---|---|---|---|
 | OrderCreated | order_balance | order_pending | order |
 | PaymentConfirmed | payment_received | order_balance | order |
+| PaymentFailed | order_pending | order_balance | order |
 | FeeCalculated | fees_owed | payment_received | fee |
 | PaymentRefunded | customer_refund | payment_received | order |
 | PaymentRefunded, after the fee | payment_received | fees_owed | fee |
 | SettlementProcessed | seller_payout | payment_received | order minus fee |
 
-`order_pending` is the counterpart of the order itself. It keeps its credit after settlement and equals the fee plus the payout.
+`order_pending` is the counterpart of the order itself. It keeps its credit after settlement and equals the fee plus the payout. A declined payment gives the opening entry back, so both accounts end at zero.
 
 ## Refunds
 
@@ -94,7 +95,10 @@ Rows from before these rules are not checked. The owner of the database can stil
 | Events and payment processor | A double charge, or a refund that was never sent |
 | Settlement and its payouts | A settlement with the wrong total |
 
-A payment that is being made at that moment can show up as a charge without an event. It is gone in the next report. Refunds from before the processor had its own table also show up, because the old code never sent them.
+A payment that is being made at that moment can show up as a charge without an event. It is gone in the next report. Two kinds of older orders also show up, because their old rows are not rewritten:
+
+- refunds from before the processor had its own table, which were never sent,
+- declined orders from before their opening entry was given back.
 
 ## Settlement
 

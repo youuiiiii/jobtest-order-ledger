@@ -52,6 +52,7 @@ const checks: Record<string, Prisma.Sql> = {
       VALUES
         ('OrderCreated', 'amount', 'order_balance', 'order_pending'),
         ('PaymentConfirmed', 'amount', 'payment_received', 'order_balance'),
+        ('PaymentFailed', 'amount', 'order_pending', 'order_balance'),
         ('FeeCalculated', 'fee', 'fees_owed', 'payment_received'),
         ('PaymentRefunded', 'amount', 'customer_refund', 'payment_received'),
         ('SettlementProcessed', 'payout', 'seller_payout', 'payment_received')

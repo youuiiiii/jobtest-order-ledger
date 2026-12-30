@@ -67,9 +67,14 @@ export async function recordPaymentFailure(input: PaymentFailureInput) {
     from: ["CREATED"],
     to: "FAILED",
     invalidMessage: "payment failure requires a payable order",
-    build: () => ({
-      payload: { amount: toMoney(amount), reason: input.reason }
-    })
+    build: (order) => {
+      requireOrderAmount(order, amount);
+      return {
+        payload: { amount: toMoney(amount), reason: input.reason },
+        // Nobody will pay this order, so its opening entry is given back.
+        entries: [{ debit: "order_pending", credit: "order_balance", amount }]
+      };
+    }
   });
 }
 
