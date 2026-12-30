@@ -13,11 +13,22 @@ export function nextIdempotencyKey(action: string, orderId: string) {
   return `ui_${action}_${orderId}_${Date.now()}`;
 }
 
+export async function getJson<TResponse>(url: string): Promise<TResponse> {
+  const response = await fetch(url);
+
+  if (!response.ok) {
+    throw new Error("Request failed");
+  }
+
+  return response.json();
+}
+
 export async function loadOrderData(orderId: string): Promise<LoadedOrder> {
+  const id = encodeURIComponent(orderId);
   const [orderResponse, ledgerResponse, verifyResponse] = await Promise.all([
-    fetch(`${API_BASE_URL}/orders/${orderId}`),
-    fetch(`${API_BASE_URL}/orders/${orderId}/ledger`),
-    fetch(`${API_BASE_URL}/verify-ledger/${orderId}`)
+    fetch(`${API_BASE_URL}/orders/${id}`),
+    fetch(`${API_BASE_URL}/orders/${id}/ledger`),
+    fetch(`${API_BASE_URL}/verify-ledger/${id}`)
   ]);
 
   if (!orderResponse.ok) {
